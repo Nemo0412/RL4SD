@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Generate publication-quality figures of learned speculative tree patterns and joint RL policies."""
 
+import argparse
 import collections
 import json
 import os
+from pathlib import Path
 import numpy as np
 import matplotlib
 matplotlib.use("Agg")
@@ -11,9 +13,10 @@ import matplotlib.pyplot as plt
 import matplotlib.patches as patches
 from matplotlib.lines import Line2D
 
-ROOT = "/home/ll5914/RL4SD/RL-for-Adaptive-Speculative-Trees"
+ROOT = str(Path(__file__).resolve().parents[2])
 RES_DIR = os.path.join(ROOT, "results")
 FIG_DIR = os.path.join(ROOT, "figures")
+PLOT_DATA_JSON = os.path.join(FIG_DIR, "plot_data.json")
 os.makedirs(FIG_DIR, exist_ok=True)
 BENCHES = ["mt_bench", "humaneval", "gsm8k"]
 
@@ -339,7 +342,7 @@ def plot_tree_patterns():
     print("Saved:", out_png, out_pdf)
 
 
-def plot_policy_heatmaps():
+def plot_policy_heatmaps(use_json=False):
     models = [
         ("dsr1_8b", "DeepSeek-R1-8B\n(+15.4% vs EAGLE-3)", "Oranges", "#EA580C"),
         ("vicuna13b", "Vicuna-13B\n(+3.8% vs EAGLE-3)", "Blues", "#2563EB"),
@@ -348,28 +351,36 @@ def plot_policy_heatmaps():
     ]
     size_bins = [25, 50, 60, 75, 100, 125, 150, 175]
     depths = list(range(1, 11))
+    cached_json = json.load(open(PLOT_DATA_JSON)) if (use_json or not os.path.exists(os.path.join(RES_DIR, BENCHES[0], "dsr1_8b_policy_t0.jsonl"))) else None
 
     fig, axes = plt.subplots(1, 4, figsize=(15.4, 4.35), sharey=True, gridspec_kw={"wspace": 0.14})
 
     for idx, (m, title, cmap_name, accent) in enumerate(models):
         ax = axes[idx]
-        mat = np.zeros((len(depths), len(size_bins)), dtype=float)
-        bench_d = {}
-        total = 0
-        for b in BENCHES:
-            bd = []
-            for line in open(os.path.join(RES_DIR, b, f"{m}_policy_t0.jsonl")):
-                c = json.loads(line)["choices"][0]
-                ds = c["dyn_depths"]
-                ts = c["dyn_tokens"]
-                bd.extend(ds)
-                for d, t in zip(ds, ts):
-                    t_bin = 100 if t == 110 else t
-                    if 1 <= d <= 10 and t_bin in size_bins:
-                        mat[d - 1, size_bins.index(t_bin)] += 1
-                    total += 1
-            bench_d[b] = float(np.mean(bd))
-        pct = 100.0 * mat / max(1, total)
+        if cached_json is not None:
+            md = cached_json["models"][m]["methods"]["policy"]
+            json_bins = cached_json["meta"]["size_bins"]
+            col_idxs = [json_bins.index(s) for s in size_bins]
+            pct = np.array([[md["joint_depth_size_pct"][r][c] for c in col_idxs] for r in range(len(depths))], dtype=float)
+            bench_d = {b: md["per_bench"][b]["mean_depth"] for b in BENCHES}
+        else:
+            mat = np.zeros((len(depths), len(size_bins)), dtype=float)
+            bench_d = {}
+            total = 0
+            for b in BENCHES:
+                bd = []
+                for line in open(os.path.join(RES_DIR, b, f"{m}_policy_t0.jsonl")):
+                    c = json.loads(line)["choices"][0]
+                    ds = c["dyn_depths"]
+                    ts = c["dyn_tokens"]
+                    bd.extend(ds)
+                    for d, t in zip(ds, ts):
+                        t_bin = 100 if t == 110 else t
+                        if 1 <= d <= 10 and t_bin in size_bins:
+                            mat[d - 1, size_bins.index(t_bin)] += 1
+                        total += 1
+                bench_d[b] = float(np.mean(bd))
+            pct = 100.0 * mat / max(1, total)
 
         vmax = max(25.0, float(pct.max()))
         im = ax.imshow(pct, origin="lower", aspect="auto", cmap=cmap_name, vmin=0, vmax=vmax)
@@ -437,5 +448,8 @@ def plot_policy_heatmaps():
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--from-json", action="store_true", help="Read aggregated figures/plot_data.json instead of raw results/ JSONLs")
+    args = parser.parse_args()
     plot_tree_patterns()
-    plot_policy_heatmaps()
+    plot_policy_heatmaps(use_json=args.from_json)

@@ -3,8 +3,10 @@
 Fixed EAGLE-3 vs. Ours (Joint MAPPO) on DeepSeek-R1-8B and Vicuna-13B.
 """
 
+import argparse
 import json
 import os
+from pathlib import Path
 import numpy as np
 import matplotlib
 matplotlib.use("Agg")
@@ -12,9 +14,10 @@ import matplotlib.pyplot as plt
 import matplotlib.patches as patches
 from matplotlib.lines import Line2D
 
-ROOT = "/home/ll5914/RL4SD/RL-for-Adaptive-Speculative-Trees"
+ROOT = str(Path(__file__).resolve().parents[2])
 RES_DIR = os.path.join(ROOT, "results")
 FIG_DIR = os.path.join(ROOT, "figures")
+PLOT_DATA_JSON = os.path.join(FIG_DIR, "plot_data.json")
 os.makedirs(FIG_DIR, exist_ok=True)
 BENCHES = ["mt_bench", "humaneval", "gsm8k"]
 
@@ -34,8 +37,20 @@ plt.rcParams.update({
 })
 
 
-def load_curves(model_key, mode):
+def load_curves(model_key, mode, use_json=False):
     """Return (draft_reach[1..10], accept_reach[1..10], mean_al, mean_draft_ms, mean_cycle_ms)."""
+    first_fp = os.path.join(RES_DIR, BENCHES[0], f"{model_key}_{mode}_t0.jsonl")
+    if use_json or not os.path.exists(first_fp):
+        data = json.load(open(PLOT_DATA_JSON))
+        m = data["models"][model_key]["methods"][mode]
+        return (
+            m["draft_reach_1_to_10"],
+            m["accept_reach_1_to_10"],
+            m["avg_al"],
+            m["avg_draft_ms"],
+            m["avg_cycle_ms"],
+        )
+
     ds, pns, dts = [], [], []
     tot_tok, tot_wt, tot_cyc = 0, 0.0, 0
     for b in BENCHES:
@@ -263,10 +278,14 @@ def plot_survival(ax, d_e, a_e, d_p, a_p, accent, title, highlight_mode):
 
 
 def main():
-    ds_de, ds_ae, _, ds_edms, _ = load_curves("dsr1_8b", "eagle3")
-    ds_dp, ds_ap, _, ds_pdms, _ = load_curves("dsr1_8b", "policy")
-    vc_de, vc_ae, _, vc_edms, _ = load_curves("vicuna13b", "eagle3")
-    vc_dp, vc_ap, _, vc_pdms, _ = load_curves("vicuna13b", "policy")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--from-json", action="store_true", help="Read aggregated figures/plot_data.json instead of raw results/ JSONLs")
+    args = parser.parse_args()
+
+    ds_de, ds_ae, _, ds_edms, _ = load_curves("dsr1_8b", "eagle3", use_json=args.from_json)
+    ds_dp, ds_ap, _, ds_pdms, _ = load_curves("dsr1_8b", "policy", use_json=args.from_json)
+    vc_de, vc_ae, _, vc_edms, _ = load_curves("vicuna13b", "eagle3", use_json=args.from_json)
+    vc_dp, vc_ap, _, vc_pdms, _ = load_curves("vicuna13b", "policy", use_json=args.from_json)
 
     fig, axes = plt.subplots(
         2, 3, figsize=(15.0, 11.4),
