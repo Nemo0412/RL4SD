@@ -1,0 +1,35 @@
+# Python & caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Large training artifacts, checkpoints, logs, and raw eval dumps
+checkpoints/
+logs/
+wandb/
+tb_logs/
+results/
+baselines/RADAR/data/
+baselines/RADAR/output/
+*.log
+*.out
+*.err
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.ckpt
+*.zip
+*.tar
+*.tar.gz
+
+# Secrets / tokens / OS files
+.env
+*.token
+.hf_token*
+.DS_Store
+# ShareGPT500 prompt dump contains a public SendGrid-formatted key string (regenerate via make_sharegpt500.py)
+**/sharegpt500/question.jsonl

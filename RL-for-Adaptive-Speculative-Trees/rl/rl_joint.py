@@ -1,0 +1,1482 @@
+"""Joint width + size draft policy for EAGLE speculative decoding, trained with MAPPO-style CTDE.
+
+Two cooperating agents shape each draft-and-verify cycle:
+  - width actor: before each draft layer, picks how many nodes to expand (H_MAP; 0 = stop drafting);
+  - size actor:  after drafting, picks how many tree tokens to verify (SIZE_MAP).
+Execution is decentralised: each actor is a separate MLP that sees only its own observation (width_obs / size_obs),
+and at inference the two actors run alone. Training is centralised: one critic sees the full observation
+[mode flag | width_obs | size_obs]. The agents act in turns (one agent per environment step, mode flag says whose
+turn) and share one reward, the measured throughput of the cycle. Optimisation is MaskablePPO with MAPPO details
+(per-agent advantage normalisation, value normalisation); action masks expose only the acting agent's actions.
+"""
+import sys
+import os
+
+project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if project_root not in sys.path:
+    sys.path.insert(0, project_root)
+import gymnasium as gym
+from gymnasium import spaces
+import numpy as np
+import torch
+import torch.nn as nn
+import random # Import random for sampling
+import time # Make sure time is imported
+try:
+    from ..model.ea_model import EaModel
+    from ..model.kv_cache import initialize_past_key_values
+    from ..model.utils import *
+except:
+    # Assuming 'eagle' is the fallback path you intend
+    from eagle.model.ea_model import EaModel
+    from eagle.model.kv_cache import initialize_past_key_values
+    from eagle.model.utils import *
+import json
+from sb3_contrib import MaskablePPO
+from sb3_contrib.common.maskable.policies import MaskableActorCriticPolicy
+from sb3_contrib.common.maskable.distributions import MaskableCategoricalDistribution
+from stable_baselines3.common.callbacks import BaseCallback
+from stable_baselines3.common.callbacks import CallbackList
+from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
+from stable_baselines3.common.running_mean_std import RunningMeanStd
+import re
+import argparse
+import wandb
+from wandb.integration.sb3 import WandbCallback
+
+torch.set_float32_matmul_precision("high")
+
+parser = argparse.ArgumentParser(description="hello rl")
+
+parser.add_argument(
+    "--base_model_path",
+    type=str,
+    default="meta-llama/Llama-3.1-8B-Instruct",
+    help="Path or HuggingFace hub name for the base model."
+)
+parser.add_argument(
+    "--ea_model_path",
+    type=str,
+    default="yuhuili/EAGLE3-LLaMA3.1-Instruct-8B",
+    help="Path or HuggingFace hub name for the EA model."
+)
+parser.add_argument(
+    "--data_dir",
+    type=str,
+    default="./eagle/data",
+    help="Base directory for the datasets."
+)
+parser.add_argument(
+    "--rl_checkpoint_path",
+    type=str,
+    default="",
+    help="Path to an existing RL checkpoint zip file to resume training."
+)
+# =================================================================
+
+parser.add_argument("--n_steps", type=int, default=128)
+parser.add_argument("--gamma", type=float, default=1.0,
+                    help="Discount per decision. Episodes are one draft-verify cycle, so 1.0 (undiscounted) "
+                         "avoids biasing the policy toward ending the cycle early.")
+parser.add_argument("--no_per_agent_adv_norm", action="store_true",
+                    help="Disable per-agent (width / size) advantage normalisation; use SB3's global one instead.")
+parser.add_argument("--no_value_norm", action="store_true",
+                    help="Disable MAPPO-style running normalisation of the critic's value targets.")
+parser.add_argument("--batch_size", type=int, default=64)
+parser.add_argument("--n_epochs", type=int, default=1)
+parser.add_argument("--lr", type=float, default=3e-4, help="Initial learning rate for the optimizer.")
+parser.add_argument("--total_timesteps", type=int, default=256, help="Total number of timesteps for training.")
+parser.add_argument("--warmup_timesteps", type=int, default=10, help="Number of warmup timesteps for the learning rate schedule.")
+parser.add_argument("--eval_freq", type=int, default=10000, help="Frequency (in timesteps) to run evaluation.")
+parser.add_argument("--save_path", type=str, default="./")
+parser.add_argument("--ent_coef", type=float, default=0)
+parser.add_argument("--vf_coef", type=float, default=0.5, help="Value function loss coefficient in the PPO objective.")
+parser.add_argument("--freeze_actor_steps", type=int, default=0,
+                    help="Freeze the actor networks for this many timesteps so the value network can warm up.")
+parser.add_argument("--clip_range", type=float, default=0.2, help="PPO clipping parameter for the policy ratio.")
+parser.add_argument("--clip_range_vf", type=float, default=None, help="PPO clipping parameter for the value function.")
+parser.add_argument("--dataset_train", type=str, default="humaneval")
+parser.add_argument("--n_val", type=int, default=32, help="Prompts held out (fixed seed) for validation.")
+parser.add_argument('--width_pi_arch', type=int, nargs='+', default=[128, 64],
+                    help="Width actor MLP architecture. Example: --width_pi_arch 128 64")
+parser.add_argument('--size_pi_arch', type=int, nargs='+', default=[1024, 256],
+                    help="Size actor MLP architecture. Example: --size_pi_arch 1024 256")
+parser.add_argument('--vf_arch', type=int, nargs='+', default=[128, 128, 64],
+                    help="Centralized critic MLP architecture. Example: --vf_arch 128 128 64")
+parser.add_argument("--max_depth", type=int, default=-1)
+parser.add_argument("--beam_width", type=int, default=10, help="Per-parent expansion count K for EA forward.")
+parser.add_argument("--total_tokens", type=int, default=200, help="Used only for model initialisation; total tokens are chosen by the size policy at runtime.")
+parser.add_argument("--device_map", type=str, default=None, help="e.g. auto: shard the base model across the visible GPUs (large models such as Qwen3-30B-A3B).")
+parser.add_argument("--torch_dtype", type=str, default="float16", help="float16 (default) or bfloat16 (e.g. gpt-oss).")
+parser.add_argument("--val_at_start", action="store_true",
+                    help="Run validation at step 0 with the default EAGLE-3 tree (depth 8, top-k 10, 60 tokens) plus the "
+                         "fixed-policy reachability check, and log it to wandb.")
+parser.add_argument("--no_decision_cost", action="store_true",
+                    help="Do not charge the agents' decision cost (inference's CUDA-graphed obs + actor work) in the reward time.")
+parser.add_argument("--no_reasoning", action="store_true", help="gpt-oss (harmony): prefill an empty analysis message so the model answers directly in the final channel.")
+parser.add_argument("--use_reference", action="store_true",
+                    help="Build input_ids from prompt+reference instead of prompt-only.")
+parser.add_argument("--no_pipeline", action="store_true",
+                    help="Sequential width policy: each layer's width is decided from that layer's own scores and waited on (no one-layer-ahead overlap) in training, validation and evaluation.")
+parser.add_argument("--width_map", type=int, nargs="+", default=list(range(0, 101, 10)), help="Width actions (nodes to expand; 0 = stop). Old checkpoints: 0 10 20 30 40 50.")
+parser.add_argument("--size_map", type=int, nargs="+", default=[25, 50, 60, 75, 100, 125, 150, 175, 200], help="Size actions (tokens to verify, <= 200). Old 8-size checkpoints: 25 50 75 100 125 150 175 200.")
+args = parser.parse_args()
+
+H_MAP    = tuple(args.width_map)                  # width actions (default 0 = stop, 10..100): index → nodes to expand; must match cnets.topK_genrate
+SIZE_MAP = tuple(args.size_map)                   # size actions:  index → total tokens to verify
+assert max(SIZE_MAP) <= 200, "size actions must be <= 200 (SIZE_TOP_SCORES)"
+
+# Observation / action space dimensions
+WIDTH_OBS_DIM = 103   # 50 cumul log-probs + 50 local log-probs + 3 scalars (same layout as rl_width)
+SIZE_TOP_SCORES = 200                  # = max(SIZE_MAP): the scores the size choice selects from
+# top-200 tree scores (sorted, zero-padded) + tree depth + sequence length
+# + expected accepted draft tokens for each budget in SIZE_MAP
+SIZE_OBS_DIM  = SIZE_TOP_SCORES + 2 + len(SIZE_MAP)
+# Full obs seen by the centralized critic: [mode_flag | width_obs | size_obs]
+FULL_OBS_DIM  = 1 + WIDTH_OBS_DIM + SIZE_OBS_DIM  # 314
+# Unified action space must cover both width (4) and size (3) actions
+SIZE_K_MAX    = max(len(H_MAP), len(SIZE_MAP))
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _make_mlp(in_dim: int, arch: list) -> tuple:
+    """Build a Sequential ReLU MLP. Returns (network, output_dim)."""
+    layers = []
+    prev = in_dim
+    for h in arch:
+        layers.append(nn.Linear(prev, h))
+        layers.append(nn.ReLU())
+        prev = h
+    return nn.Sequential(*layers), prev
+
+
+class _DummyMlpExtractor(nn.Module):
+    """Placeholder so SB3 helper methods that reference mlp_extractor don't crash."""
+    latent_dim_pi = 1
+    latent_dim_vf = 1
+
+    def forward(self, x):
+        return x, x
+
+    def set_training_mode(self, mode: bool):
+        self.train(mode)
+
+
+# ---------------------------------------------------------------------------
+# Joint actor-critic policy
+# ---------------------------------------------------------------------------
+
+class JointActorCriticPolicy(MaskableActorCriticPolicy):
+    """
+    MAPPO-style CTDE policy: two decentralised actor MLPs (width_net, size_net) + one centralised critic.
+
+    Width actor  — small MLP, runs at every tree-expansion step.
+                   Receives width_obs (WIDTH_OBS_DIM = 103).  Action space: Discrete(len(H_MAP)).
+    Size actor   — larger MLP, runs once per draft-verify cycle.
+                   Receives size_obs (SIZE_OBS_DIM = 202 + len(SIZE_MAP)).  Action space: Discrete(len(SIZE_MAP)).
+    Critic       — training only; sees the full obs (FULL_OBS_DIM) always, regardless of mode.
+
+    The obs vector passed by the env is always:
+        [mode_flag (1) | width_obs (WIDTH_OBS_DIM) | size_obs (SIZE_OBS_DIM)] = FULL_OBS_DIM.
+    Action masks provided by the env restrict to the appropriate sub-space.
+    """
+
+    def __init__(
+        self,
+        observation_space,
+        action_space,
+        lr_schedule,
+        width_pi_arch=(128, 64),
+        size_pi_arch=(1024, 256),
+        critic_vf_arch=(128, 128, 64),
+        **kwargs,
+    ):
+        # Store arches before super().__init__ calls _build
+        self._width_pi_arch = list(width_pi_arch)
+        self._size_pi_arch  = list(size_pi_arch)
+        self._critic_vf_arch = list(critic_vf_arch)
+        # Discard any net_arch kwarg so SB3 doesn't try to build its own networks
+        kwargs.pop("net_arch", None)
+        super().__init__(observation_space, action_space, lr_schedule,
+                         net_arch=[], **kwargs)
+
+    def _build_mlp_extractor(self) -> None:
+        # Overridden to prevent SB3 from building its own MlpExtractor.
+        self.mlp_extractor = _DummyMlpExtractor()
+
+    def _build(self, lr_schedule) -> None:
+        # Build feature extractor (FlattenExtractor by default — passes obs through unchanged)
+        self._build_mlp_extractor()
+
+        # Width actor
+        self.width_net, w_out = _make_mlp(WIDTH_OBS_DIM, self._width_pi_arch)
+        self.width_action_head = nn.Linear(w_out, len(H_MAP))
+
+        # Size actor
+        self.size_net, s_out = _make_mlp(SIZE_OBS_DIM, self._size_pi_arch)
+        self.size_action_head = nn.Linear(s_out, len(SIZE_MAP))
+
+        # Centralized critic. It predicts values in normalised return space; ret_mean / ret_std
+        # (maintained by MAPPO.collect_rollouts) map them back for GAE. Identity if value norm is off.
+        self.critic_net, c_out = _make_mlp(FULL_OBS_DIM, self._critic_vf_arch)
+        self.value_net = nn.Linear(c_out, 1)
+        self.register_buffer("ret_mean", torch.zeros(1))
+        self.register_buffer("ret_std",  torch.ones(1))
+
+        # Masked categorical distribution
+        self.action_dist = MaskableCategoricalDistribution(self.action_space.n)
+
+        self.optimizer = self.optimizer_class(
+            self.parameters(), lr=lr_schedule(1), **self.optimizer_kwargs
+        )
+
+    # -----------------------------------------------------------------------
+    # Internal helpers
+    # -----------------------------------------------------------------------
+
+    def _compute_logits(self, features: torch.Tensor) -> torch.Tensor:
+        """
+        Compute per-sample logits over the unified Discrete(SIZE_K_MAX) action space.
+        Width-mode samples get logits for actions 0..len(H_MAP)-1; the rest are left 0
+        (they will be masked to -inf by the masked distribution anyway).
+        Size-mode samples get logits for actions 0..len(SIZE_MAP)-1.
+        """
+        # VecNormalize also normalises the mode flag: mode 0 -> <= 0, mode 1 -> > 0.
+        # .long() on the normalised value never yields 1, so route on its sign.
+        mode       = (features[:, 0] > 0).long()    # [B]
+        width_obs  = features[:, 1 : 1 + WIDTH_OBS_DIM]
+        size_obs   = features[:, 1 + WIDTH_OBS_DIM :]
+
+        batch_size = features.shape[0]
+        logits = features.new_zeros(batch_size, self.action_space.n)
+
+        width_idx = (mode == 0).nonzero(as_tuple=True)[0]
+        size_idx  = (mode == 1).nonzero(as_tuple=True)[0]
+
+        if len(width_idx) > 0:
+            w_logits = self.width_action_head(self.width_net(width_obs[width_idx]))
+            logits[width_idx, : len(H_MAP)] = w_logits
+
+        if len(size_idx) > 0:
+            s_logits = self.size_action_head(self.size_net(size_obs[size_idx]))
+            logits[size_idx, :len(SIZE_MAP)] = s_logits
+
+        return logits
+
+    def _compute_values(self, features: torch.Tensor) -> torch.Tensor:
+        """Critic output in normalised return space."""
+        return self.value_net(self.critic_net(features))
+
+    def _denorm_values(self, values: torch.Tensor) -> torch.Tensor:
+        return values * self.ret_std + self.ret_mean
+
+    # -----------------------------------------------------------------------
+    # Public SB3 interface
+    # -----------------------------------------------------------------------
+
+    def forward(self, obs, deterministic: bool = False, action_masks=None):
+        features = self.extract_features(obs)
+        logits   = self._compute_logits(features)
+        values   = self._denorm_values(self._compute_values(features))  # raw scale, used for GAE
+
+        distribution = self.action_dist.proba_distribution(action_logits=logits)
+        if action_masks is not None:
+            distribution.apply_masking(action_masks)
+
+        actions  = distribution.get_actions(deterministic=deterministic)
+        log_prob = distribution.log_prob(actions)
+        actions  = actions.reshape((-1, *self.action_space.shape))
+        return actions, values, log_prob
+
+    def evaluate_actions(self, obs, actions, action_masks=None):
+        features = self.extract_features(obs)
+        logits   = self._compute_logits(features)
+        # Normalised scale: only used by train(), whose returns / old_values MAPPO has normalised.
+        values   = self._compute_values(features)
+
+        distribution = self.action_dist.proba_distribution(action_logits=logits)
+        if action_masks is not None:
+            distribution.apply_masking(action_masks)
+
+        log_prob = distribution.log_prob(actions)
+        entropy  = distribution.entropy()
+        return values, log_prob, entropy
+
+    def predict_values(self, obs):
+        features = self.extract_features(obs)
+        return self._denorm_values(self._compute_values(features))
+
+
+# ---------------------------------------------------------------------------
+# MAPPO training loop
+# ---------------------------------------------------------------------------
+
+def _is_size_step(obs) -> np.ndarray:
+    """Mode flag (index 0) is > 0 for size steps, normalised or not."""
+    return obs[..., 0] > 0
+
+
+class MAPPO(MaskablePPO):
+    """
+    MaskablePPO with the MAPPO training details for the turn-based width / size agents:
+      - per-agent advantage normalisation (size steps are a small fraction of the batch,
+        so a global normalisation lets the width agent's scale dominate);
+      - value normalisation: the critic regresses running-normalised returns;
+      - per-agent rollout and post-update diagnostics under mappo_width/*, mappo_size/*
+        (and return-normalisation stats under mappo_overall/*).
+    """
+
+    def __init__(self, *args, per_agent_adv_norm=True, value_norm=True, **kwargs):
+        self.per_agent_adv_norm = per_agent_adv_norm
+        self.value_norm = value_norm
+        self.ret_rms = RunningMeanStd(shape=())
+        if per_agent_adv_norm:
+            kwargs["normalize_advantage"] = False
+        super().__init__(*args, **kwargs)
+
+    def collect_rollouts(self, *args, **kwargs) -> bool:
+        ok = super().collect_rollouts(*args, **kwargs)
+        if not ok:
+            return ok
+        buf = self.rollout_buffer  # arrays are [n_steps, n_envs, ...] until the first get()
+        is_size = _is_size_step(buf.observations)
+        self._log_rollout_stats(buf, is_size)
+
+        if self.per_agent_adv_norm:
+            for m in (~is_size, is_size):
+                if m.sum() > 1:
+                    a = buf.advantages[m]
+                    buf.advantages[m] = (a - a.mean()) / (a.std() + 1e-8)
+
+        if self.value_norm:
+            # Returns / values were computed in raw scale; move them (and the critic's
+            # denormaliser for the next rollout) to the updated normalised scale.
+            self.ret_rms.update(buf.returns.flatten())
+            mean = float(self.ret_rms.mean)
+            std  = float(np.sqrt(self.ret_rms.var + 1e-8))
+            buf.returns = ((buf.returns - mean) / std).astype(np.float32)
+            buf.values  = ((buf.values  - mean) / std).astype(np.float32)
+            self.policy.ret_mean.fill_(mean)
+            self.policy.ret_std.fill_(std)
+            self.logger.record("mappo_overall/ret_mean", mean)
+            self.logger.record("mappo_overall/ret_std", std)
+        return ok
+
+    def _log_rollout_stats(self, buf, is_size):
+        if is_size.any():  # mean cycle reward (only size steps are rewarded): throughput / 100
+            self.logger.record("train/reward_mean", float(buf.rewards[is_size].mean()))
+        for name, m, amap in (("width", ~is_size, H_MAP), ("size", is_size, SIZE_MAP)):
+            n = int(m.sum())
+            self.logger.record(f"mappo_{name}/frac_steps", n / m.size)
+            if n == 0:
+                continue
+            acts = buf.actions[m].astype(np.int64).flatten()
+            counts = np.bincount(acts, minlength=len(amap))[:len(amap)]
+            for a, c in zip(amap, counts):
+                self.logger.record(f"mappo_{name}/pct_{a}", 100.0 * c / n)
+            self.logger.record(f"mappo_{name}/adv_mean", float(buf.advantages[m].mean()))
+            self.logger.record(f"mappo_{name}/adv_std", float(buf.advantages[m].std()))
+            self.logger.record(f"mappo_{name}/value_mean", float(buf.values[m].mean()))
+
+    def train(self) -> None:
+        super().train()
+        self._log_update_stats()
+
+    @torch.no_grad()
+    def _log_update_stats(self):
+        """Per-agent KL / clip fraction / entropy / value error of the updated policy on this rollout."""
+        clip_range = self.clip_range(self._current_progress_remaining)
+        for data in self.rollout_buffer.get(batch_size=None):
+            actions = data.actions.long().flatten()
+            values, log_prob, entropy = self.policy.evaluate_actions(
+                data.observations, actions, action_masks=data.action_masks)
+            log_ratio = log_prob - data.old_log_prob
+            ratio = torch.exp(log_ratio)
+            is_size = _is_size_step(data.observations)
+            for name, m in (("width", ~is_size), ("size", is_size)):
+                if m.sum() == 0:
+                    continue
+                self.logger.record(f"mappo_{name}/approx_kl", float(((ratio[m] - 1) - log_ratio[m]).mean()))
+                self.logger.record(f"mappo_{name}/clip_frac", float(((ratio[m] - 1).abs() > clip_range).float().mean()))
+                self.logger.record(f"mappo_{name}/entropy", float(entropy[m].mean()))
+                self.logger.record(f"mappo_{name}/value_mse", float(((values.flatten()[m] - data.returns[m]) ** 2).mean()))
+
+
+# ---------------------------------------------------------------------------
+# Policy wrapper for inference inside eagenerate (width only)
+# ---------------------------------------------------------------------------
+
+class _GraphedActor(torch.nn.Module):
+    """One joint-policy actor (net + head) with VecNormalize obs normalisation, replayed via a
+    CUDA graph -- same scheme as rl_width._PolicyWrapper. Call capture(dev) before forward(),
+    which returns the action index."""
+
+    def __init__(self, net, head, obs_rms, obs_slice, n_actions):
+        super().__init__()
+        self.net           = net
+        self.head          = head
+        self.obs_dim       = obs_slice.stop - obs_slice.start
+        self.action_counts = [0] * n_actions
+        if obs_rms is not None:
+            self.register_buffer("obs_mean", torch.tensor(obs_rms.mean[obs_slice], dtype=torch.float32))
+            self.register_buffer("obs_var",  torch.tensor(obs_rms.var[obs_slice],  dtype=torch.float32))
+        else:
+            self.obs_mean = self.obs_var = None
+        self._graph      = None
+        self._static_obs = None
+        self._static_out = None
+
+    def _run(self, obs):
+        if self.obs_mean is not None:
+            obs = torch.clamp(
+                (obs.float() - self.obs_mean) / torch.sqrt(self.obs_var + 1e-8),
+                -10.0, 10.0,
+            )
+        return self.head(self.net(obs.float())).argmax(dim=-1)
+
+    def capture(self, dev):
+        self._static_obs = torch.zeros(1, self.obs_dim, dtype=torch.float32, device=dev)
+        for _ in range(3):
+            self._run(self._static_obs)
+        torch.cuda.synchronize(dev)
+        self._graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self._graph):
+            self._static_out = self._run(self._static_obs)
+        self._host_out = torch.empty(self._static_out.shape, dtype=self._static_out.dtype).pin_memory()
+        self._done = torch.cuda.Event()
+
+    def forward(self, obs) -> int:
+        self._static_obs.copy_(obs)
+        self._graph.replay()
+        action = int(self._static_out.item())
+        self.action_counts[action] += 1
+        return action
+
+    def launch(self, obs) -> None:
+        """Queue the actor without syncing; read the action later with result()."""
+        self._static_obs.copy_(obs)
+        self._graph.replay()
+        self._host_out.copy_(self._static_out, non_blocking=True)
+        self._done.record()
+
+    def result(self) -> int:
+        """Wait only for the work queued up to the last launch(), then return the action index."""
+        self._done.synchronize()
+        action = int(self._host_out[0])
+        self.action_counts[action] += 1
+        return action
+
+    # Fused width obs, identical to eagle/model/ea_model.py load_rl_joint_model's actor (what
+    # evaluation uses): the obs is built from the layer's raw scores inside the CUDA graph.
+    def _capture_scores(self, n):
+        N, dev = (self.obs_dim - 3) // 2, self._static_scalars.device
+        scores = torch.zeros(n, dtype=torch.float32, device=dev)
+        local  = torch.zeros(n, dtype=torch.float32, device=dev)
+        def build():
+            m = min(N, n)
+            obs = torch.zeros(1, self.obs_dim, dtype=torch.float32, device=dev)
+            obs[0, :m]      = torch.topk(scores, m).values
+            obs[0, N:N + m] = torch.topk(local, m).values
+            obs[0, 2 * N:]  = self._static_scalars
+            return self._run(obs)
+        for _ in range(3):
+            build()
+        torch.cuda.synchronize(dev)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = build()
+        self._score_graphs[n] = (graph, scores, local, out)
+
+    def capture_scores(self, dev, sizes):
+        self._scalars_pin    = torch.zeros(3, dtype=torch.float32).pin_memory()
+        self._scalars_np     = self._scalars_pin.numpy()
+        self._static_scalars = torch.zeros(3, dtype=torch.float32, device=dev)
+        self._score_graphs   = {}
+        for n in sizes:
+            self._capture_scores(n)
+
+    def launch_scores(self, scores, local, scalars):
+        """launch() that builds the obs inside the graph from the layer's raw scores."""
+        if scores.numel() not in self._score_graphs:
+            self._capture_scores(scores.numel())
+        graph, s_buf, l_buf, out = self._score_graphs[scores.numel()]
+        s_buf.copy_(scores.reshape(-1))
+        l_buf.copy_(local.reshape(-1))
+        self._scalars_np[:] = scalars
+        self._static_scalars.copy_(self._scalars_pin, non_blocking=True)
+        graph.replay()
+        self._host_out.copy_(out, non_blocking=True)
+        self._done.record()
+
+
+class _PolicyWrapper(_GraphedActor):
+    """Width actor for topK_genrate: 103-dim width obs [1, 103] -> H_MAP index, like rl_width."""
+
+    def __init__(self, joint_policy, obs_rms):
+        # obs_rms covers the full 314-dim obs; width obs is at indices 1:104
+        super().__init__(joint_policy.width_net, joint_policy.width_action_head, obs_rms,
+                         slice(1, 1 + WIDTH_OBS_DIM), len(H_MAP))
+
+    def forward(self, obs) -> int:
+        return H_MAP[super().forward(obs)]
+
+    def result(self) -> int:
+        return H_MAP[super().result()]
+
+
+class _SizePolicyWrapper(_GraphedActor):
+    """Size actor for topK_genrate: 210-dim size obs [1, 210] -> total_tokens."""
+
+    def __init__(self, joint_policy, obs_rms):
+        # size obs occupies indices [1+WIDTH_OBS_DIM : FULL_OBS_DIM] = [104:314]
+        super().__init__(joint_policy.size_net, joint_policy.size_action_head, obs_rms,
+                         slice(1 + WIDTH_OBS_DIM, FULL_OBS_DIM), len(SIZE_MAP))
+
+    def forward(self, obs) -> int:
+        return SIZE_MAP[super().forward(obs)]
+
+
+def adawm_schedule(initial_lr: float, warmup_steps: int, total_timesteps: int):
+    def func(progress_remaining: float) -> float:
+        current_timesteps = total_timesteps * (1 - progress_remaining)
+        if current_timesteps < warmup_steps:
+            return initial_lr * (current_timesteps / warmup_steps) if warmup_steps > 0 else initial_lr
+        else:
+            decay_progress = (current_timesteps - warmup_steps) / (total_timesteps - warmup_steps) if (total_timesteps - warmup_steps) > 0 else 1.0
+            return initial_lr * (1 - decay_progress)
+    return func
+
+class CustomTensorboardCallback(BaseCallback):
+    def __init__(self, verbose=0, save_freq=args.eval_freq, save_path=args.save_path, model=None, val_ids_list=None, vec_norm=None):
+        super().__init__(verbose)
+        self.save_freq = save_freq
+        self.save_path = save_path
+        self.last_saved_timestep = 0
+        self.ea_model = model
+        self.val_ids_list = val_ids_list
+        self.vec_norm = vec_norm
+        self._val_steps = []
+        self._action_pct_history      = [[] for _ in range(len(H_MAP))]
+        self._size_action_pct_history = [[] for _ in range(len(SIZE_MAP))]
+
+    def _on_training_start(self) -> None:
+        if args.val_at_start:  # default-tree reference at step 0 (off by default)
+            self._run_validation()
+
+    @torch.no_grad()
+    def _run_validation(self):
+        if self.ea_model is None or not self.val_ids_list:
+            return
+
+        ea_model = self.ea_model
+        device   = next(ea_model.parameters()).device
+
+        # Save ea_layer state
+        saved_dyn_width_ffn = ea_model.dyn_width_ffn
+        saved_dyn_size_ffn  = getattr(ea_model, 'dyn_size_ffn', None)
+        saved_top_k         = ea_model.ea_layer.top_k
+        saved_depth         = ea_model.ea_layer.depth
+        saved_total_tokens  = ea_model.ea_layer.total_tokens
+        # Validation can run mid-cycle: give eagenerate its own KV cache (it allocates one when
+        # these attributes are absent) and restore the env's base/draft KV + draft tree mask after,
+        # so the interrupted cycle doesn't verify against validation's leftover cache.
+        _kv_attrs = ("past_key_values", "past_key_values_data", "current_length_data")
+        saved_kv = {a: getattr(ea_model, a) for a in _kv_attrs if hasattr(ea_model, a)}
+        for a in saved_kv:
+            delattr(ea_model, a)
+        saved_stable_kv = getattr(ea_model.ea_layer, "stable_kv", None)
+        saved_ea_tree_mask = getattr(ea_model.ea_layer, "tree_mask", None)
+
+        if self.num_timesteps > 0:
+            obs_rms = self.vec_norm.obs_rms if self.vec_norm is not None else None
+            width_wrapper = _PolicyWrapper(self.model.policy, obs_rms).to(device).eval()
+            size_wrapper  = _SizePolicyWrapper(self.model.policy, obs_rms).to(device).eval()
+            width_wrapper.capture(device)
+            width_wrapper.capture_scores(device, [k * k for k in H_MAP if k] + [k for k in H_MAP if k])  # as evaluation
+            size_wrapper.capture(device)
+            ea_model.dyn_width_ffn = width_wrapper
+            ea_model.dyn_size_ffn  = size_wrapper
+        else:
+            width_wrapper = None
+            size_wrapper = None
+            ea_model.dyn_width_ffn         = None
+            ea_model.dyn_size_ffn          = None
+            ea_model.ea_layer.top_k        = 10
+            ea_model.ea_layer.depth        = 8
+            ea_model.ea_layer.total_tokens = 60
+
+        is_llama3 = "<|eot_id|>" in ea_model.tokenizer.get_vocab()  # as the eval scripts (llama3chat only)
+        try:
+            total_new_tokens = 0
+            total_wall_time  = 0.0
+            for input_ids in self.val_ids_list:
+                torch.cuda.synchronize()
+                t0 = time.time()
+                _, new_token, _, _, _ = ea_model.eagenerate(
+                    input_ids.clone().to(device),
+                    temperature=0.0,
+                    max_new_tokens=512,  # as evaluation
+                    log=True,
+                    is_llama3=is_llama3,
+                    pre_len=True,
+                )
+                torch.cuda.synchronize()
+                total_wall_time  += time.time() - t0
+                total_new_tokens += int(new_token)
+
+            if self.num_timesteps == 0:
+                # Reachability check: a fixed policy asking for the reference tree (width 10,
+                # 8 layers, 60 tokens) via the policy path at validation settings, with the
+                # same host syncs as the real actors.
+                class _FixedWidth:
+                    def launch(self, obs):
+                        self.cnet_step = obs[0, 100].to("cpu", non_blocking=True)
+                        self.done = torch.cuda.Event()
+                        self.done.record()
+                    def result(self):
+                        self.done.synchronize()
+                        return 10 if int(self.cnet_step) + 1 < 8 else 0
+                    def __call__(self, obs):  # --no_pipeline: width for the current layer
+                        return 10 if int(obs[0, 100]) < 8 else 0
+                ea_model.dyn_width_ffn         = _FixedWidth()
+                ea_model.dyn_size_ffn          = lambda obs: (obs[0, 0].item(), 60)[1]
+                ea_model.ea_layer.top_k        = saved_top_k
+                ea_model.ea_layer.depth        = saved_depth
+                ea_model.ea_layer.total_tokens = saved_total_tokens
+                check_tokens, check_wall = 0, 0.0
+                for input_ids in self.val_ids_list:
+                    torch.cuda.synchronize()
+                    t0 = time.time()
+                    _, new_token, _, _, _ = ea_model.eagenerate(
+                        input_ids.clone().to(device), temperature=0.0, max_new_tokens=512,
+                        log=True, is_llama3=is_llama3, pre_len=True,
+                    )
+                    torch.cuda.synchronize()
+                    check_wall   += time.time() - t0
+                    check_tokens += int(new_token)
+                print(f"[Val check] fixed policy (width 10, 8 layers, 60 tokens), top_k={saved_top_k}: "
+                      f"{check_tokens / check_wall:.2f} tok/s vs reference "
+                      f"{total_new_tokens / total_wall_time:.2f} tok/s")
+        finally:
+            ea_model.dyn_width_ffn         = saved_dyn_width_ffn
+            ea_model.dyn_size_ffn          = saved_dyn_size_ffn
+            ea_model.ea_layer.top_k        = saved_top_k
+            ea_model.ea_layer.depth        = saved_depth
+            ea_model.ea_layer.total_tokens = saved_total_tokens
+            for a in _kv_attrs:
+                if hasattr(ea_model, a):
+                    delattr(ea_model, a)
+            for a, v in saved_kv.items():
+                setattr(ea_model, a, v)
+            ea_model.ea_layer.stable_kv = saved_stable_kv
+            ea_model.ea_layer.tree_mask = saved_ea_tree_mask
+            self.model.env.venv.envs[0].finished_overall_generation = True
+
+        width_counts = width_wrapper.action_counts if width_wrapper is not None else [0] * len(H_MAP)
+        size_counts  = size_wrapper.action_counts  if size_wrapper  is not None else [0] * len(SIZE_MAP)
+        total_width  = sum(width_counts)
+        total_size   = sum(size_counts)
+        tokens_per_s_raw   = total_new_tokens / total_wall_time if total_wall_time > 0 else 0.0
+
+        self._val_steps.append(self.num_timesteps)
+        for i in range(len(H_MAP)):
+            self._action_pct_history[i].append(
+                100.0 * width_counts[i] / total_width if total_width > 0 else 0.0
+            )
+        for i in range(len(SIZE_MAP)):
+            self._size_action_pct_history[i].append(
+                100.0 * size_counts[i] / total_size if total_size > 0 else 0.0
+            )
+        wandb.log({
+            "val/tokens_per_s_raw":   tokens_per_s_raw,
+            "val/width_action_percentages": wandb.plot.line_series(
+                xs=[self._val_steps] * len(H_MAP),
+                ys=self._action_pct_history,
+                keys=[f"K={k}" for k in H_MAP],
+                title="Val Width Action Percentages (%)",
+                xname="timestep",
+            ),
+            "val/size_action_percentages": wandb.plot.line_series(
+                xs=[self._val_steps] * len(SIZE_MAP),
+                ys=self._size_action_pct_history,
+                keys=[f"T={t}" for t in SIZE_MAP],
+                title="Val Size Action Percentages (%)",
+                xname="timestep",
+            ),
+        }, step=self.num_timesteps)
+        if self.verbose > 0:
+            print(f"[Val @ {self.num_timesteps}] "
+                  f"tokens/s_raw={tokens_per_s_raw:.2f} "
+                  f"({total_new_tokens} tokens, wall={total_wall_time:.2f}s)")
+        if self.num_timesteps > 0:
+            ckpt_path = os.path.join(self.save_path, f"ppo_speculative_decoder_controller_step_{self.num_timesteps}")
+            self.model.save(ckpt_path)
+            if self.vec_norm is not None:
+                self.vec_norm.save(ckpt_path + "_vecnorm.pkl")
+            if self.verbose > 0:
+                print(f"Checkpoint saved to {ckpt_path}")
+
+    def _on_rollout_end(self) -> None:
+        if args.freeze_actor_steps <= 0:
+            return
+        freeze = self.num_timesteps < args.freeze_actor_steps
+        actor_params = (
+            list(self.model.policy.width_net.parameters()) +
+            list(self.model.policy.width_action_head.parameters()) +
+            list(self.model.policy.size_net.parameters()) +
+            list(self.model.policy.size_action_head.parameters())
+        )
+        for p in actor_params:
+            p.requires_grad_(not freeze)
+        if self.verbose > 0:
+            if freeze:
+                print(f"[{self.num_timesteps}] Actors frozen — value network warming up.")
+            else:
+                print(f"[{self.num_timesteps}] Actors unfrozen — joint training begins.")
+
+    def _on_step(self) -> bool:
+        if (self.num_timesteps - self.last_saved_timestep) >= self.save_freq:
+            self.last_saved_timestep = self.num_timesteps
+            self._run_validation()
+
+        if "infos" in self.locals and self.locals["infos"]:
+            for info in self.locals["infos"]:
+                log_data = {}
+
+                if "token_right" in info:
+                    log_data["custom/token_right"] = info["token_right"]
+                if "t_draft" in info:
+                    log_data["custom/t_draft"] = info["t_draft"]
+                if "base_reward" in info:
+                    log_data["custom/base_reward"] = info["base_reward"]
+                if "total_token_chosen_action" in info:
+                    log_data["custom/total_token_chosen_action"] = info["total_token_chosen_action"]
+                if "depth_chosen" in info:
+                    log_data["custom/random_depth"] = info["depth_chosen"]
+                if "current_seq_len" in info:
+                    log_data["custom/current_seq_len"] = info["current_seq_len"]
+                if "reward_current_step" in info:
+                    log_data["custom/reward_current_step"] = info["reward_current_step"]
+
+                if log_data:
+                    wandb.log(log_data, step=self.num_timesteps)
+
+        return True
+
+class SpeculativeDecodingEnv(gym.Env):
+    metadata = {'render_modes': [], 'render_fps': 4}
+
+    def __init__(self, model, logits_processor, input_ids_list):
+        super(SpeculativeDecodingEnv, self).__init__()
+
+        self.model = model
+        self.device = next(model.ea_layer.parameters()).device  # draft-side tensors live with the EAGLE layer (last GPU when sharded; same device otherwise)
+        self.input_ids_list = [torch.tensor(ids, dtype=torch.long, device=self.device) for ids in input_ids_list]
+        if not self.input_ids_list:
+            raise ValueError("input_ids_list cannot be empty.")
+
+        self.current_input_ids = None
+        self.logits_processor = logits_processor
+        self.finished_overall_generation = True
+
+        # Unified action space: Discrete(SIZE_K_MAX).
+        # Width steps use H_MAP indices; size steps use SIZE_MAP indices.
+        # Action masks discriminate between the two.
+        self.action_space = spaces.Discrete(SIZE_K_MAX)
+
+        # Obs: [mode_flag (1) | width_obs (103) | size_obs (210)] = 314
+        self.observation_space = spaces.Box(
+            low=-np.inf, high=np.inf, shape=(FULL_OBS_DIM,), dtype=np.float32
+        )
+
+        # mode: 0 = width (drafting), 1 = size (verification budget selection)
+        self.mode = 0
+
+        self.current_episode_rewards = []
+        # Current layer state (updated each width step)
+        self.current_layer_scores = None
+        self.current_layer_local_scores = None
+        self.current_ea_out_hidden = None
+        self.current_ea_topk_draft_ids = None
+        self.current_layer_fan_out = None
+        self.current_tree_mask_for_topk_loop = None
+        # Width chosen at the previous width step, applied at this one (one layer ahead).
+        self.pending_k = None
+
+    # -----------------------------------------------------------------------
+    # Observation helpers
+    # -----------------------------------------------------------------------
+
+    @torch.no_grad()
+    def _get_obs_width(self) -> np.ndarray:
+        """103-dim width observation (same as rl_width._get_obs)."""
+        N = 50
+        dev = self.device
+
+        def _pad_sorted(t):
+            s = torch.sort(t.float(), descending=True).values
+            if s.shape[0] >= N:
+                return s[:N]
+            return torch.cat([s, s.new_zeros(N - s.shape[0])])
+
+        sorted_cumul   = _pad_sorted(self.current_layer_scores)
+        sorted_local   = _pad_sorted(self.current_layer_local_scores)
+
+        return torch.cat([
+            sorted_cumul,
+            sorted_local,
+            sorted_cumul.new_tensor([
+                float(self.cnet_step),
+                float(self.len_posi_for_topk_loop),
+                float(self.total_candidates),
+            ])
+        ]).cpu().numpy()
+
+    @torch.no_grad()
+    def _get_obs_size(self) -> np.ndarray:
+        """210-dim size observation (same layout as topK_genrate): top-200 cumulative tree
+        scores (sorted, zero-padded), tree depth, sequence length, then for each budget T in
+        SIZE_MAP the sum of exp(score) over the top-T candidates (all of them if fewer): the
+        draft model's expected number of accepted draft tokens when verifying T."""
+        obs = np.zeros(SIZE_OBS_DIM, dtype=np.float32)
+        if self.scores_list:
+            scores = torch.cat([s.reshape(-1) for s in self.scores_list]).float()
+            top = torch.topk(scores, min(SIZE_TOP_SCORES, scores.numel())).values.cpu().numpy()
+            obs[:top.size] = top
+            csum = np.cumsum(np.exp(top))
+            obs[SIZE_TOP_SCORES + 2:] = csum[[min(T, top.size) - 1 for T in SIZE_MAP]]
+        obs[SIZE_TOP_SCORES]     = self.cnet_step                     # tree depth
+        obs[SIZE_TOP_SCORES + 1] = self.current_input_ids.shape[1]    # sequence length
+        return obs
+
+    def _get_obs(self) -> np.ndarray:
+        """Full 314-dim obs: [mode_flag | width_obs | size_obs]."""
+        mode_arr  = np.array([float(self.mode)], dtype=np.float32)
+        width_obs = self._get_obs_width()
+        size_obs  = self._get_obs_size()
+        return np.concatenate([mode_arr, width_obs, size_obs])
+
+    def action_masks(self) -> np.ndarray:
+        """Return boolean action mask for MaskablePPO."""
+        mask = np.zeros(SIZE_K_MAX, dtype=bool)
+        if self.mode == 0:
+            # Width actions pick the NEXT layer's width. After this step's expansion with
+            # pending_k the layer holds pending_k**2 nodes; on the last layer only "stop" is valid.
+            last_layer = self.cnet_step + 1 >= self.model.ea_layer.depth
+            for i, k in enumerate(H_MAP):
+                mask[i] = (k == 0) or (not last_layer and k <= self.pending_k ** 2)
+                if args.no_pipeline:  # width for this layer: at most its node count
+                    mask[i] = (k == 0) or k <= self.current_layer_scores.numel()
+        else:
+            mask[:len(SIZE_MAP)] = True  # size actions
+        return mask
+
+    def _get_info(self):
+        info = {"message": "No additional info",
+                "current_input_ids_length": self.current_input_ids.shape[1] if self.current_input_ids is not None else 0,
+                "cnet_step": self.cnet_step,
+                "mode": self.mode,
+               }
+        return info
+
+    # -----------------------------------------------------------------------
+    # Tree initialisation helpers
+    # -----------------------------------------------------------------------
+
+    @torch.no_grad()
+    def _prepare_for_next_topk_cycle(self, accepted_hidden_state_base, next_token_sampled):
+        # Cycle time is the sum of CUDA-event intervals around the work topK_genrate/eagenerate also
+        # do, so the env's own syncs and obs building between steps (which would serialise the
+        # layers that inference pipelines) are not counted
+        self.time = 0
+        _ev0 = torch.cuda.Event(enable_timing=True); _ev0.record()
+
+        input_ids_extended = torch.cat(
+            (self.current_input_ids, next_token_sampled.to(self.current_input_ids.device)), dim=1
+        )
+        self.current_sample_token_for_topk = input_ids_extended[:, -1]
+
+        self.scores_list = []
+        self.ss_token_list = []
+
+        prefix_ids = input_ids_extended[:, 1:]
+        self.len_posi_for_topk_loop = prefix_ids.shape[1]
+
+        self.model.ea_layer.reset()
+
+        K = self.model.ea_layer.top_k
+
+        # Run EA on prefix to get layer-1 candidates
+        if hasattr(self.model.ea_layer, "stable_kv") and self.model.ea_layer.stable_kv is not None:
+            kv_len = self.model.ea_layer.stable_kv[0][0].shape[2]
+            remaining_ids = prefix_ids[:, kv_len:]
+            if remaining_ids.shape[1] > 0:
+                out_hidden, past_key_values_ealayer = self.model.ea_layer(
+                    accepted_hidden_state_base,
+                    input_ids=remaining_ids,
+                    past_key_values=self.model.ea_layer.stable_kv, use_cache=True
+                )
+            else:
+                self.model.ea_layer.stable_kv = None
+                out_hidden, past_key_values_ealayer = self.model.ea_layer(
+                    accepted_hidden_state_base,
+                    input_ids=prefix_ids, use_cache=True
+                )
+        else:
+            out_hidden, past_key_values_ealayer = self.model.ea_layer(
+                accepted_hidden_state_base,
+                input_ids=prefix_ids, use_cache=True
+            )
+
+        self.model.ea_layer.stable_kv = past_key_values_ealayer
+        self.current_past_key_values_ealayer = past_key_values_ealayer
+
+        last_hidden_ea_layer = out_hidden[:, -1]  # [1, H]
+        last_headout = self.model.ea_layer.lm_head(self.model.ea_layer.norm(last_hidden_ea_layer))
+        last_p = self.model.ea_layer.logsoftmax(last_headout)
+        top = torch.topk(last_p, K, dim=-1)
+        topk_index, topk_p = top.indices, top.values  # [1, K]
+
+        layer1_scores = topk_p[0]  # [K]
+
+        self.scores_list.append(layer1_scores[None])
+        self.flat_parents_list = [torch.zeros(K, dtype=torch.long, device=layer1_scores.device)]
+        self.total_candidates = K
+        if self.model.ea_layer.config.vocab_size == self.model.ea_layer.config.draft_vocab_size:
+            self.ss_token_list.append(topk_index)
+            self.current_ea_topk_draft_ids = topk_index[0]  # [K]
+        else:
+            self.ss_token_list.append(topk_index + self.model.ea_layer.d2t[topk_index])
+            self.current_ea_topk_draft_ids = topk_index[0]  # [K] draft vocab indices
+
+        self.current_ea_out_hidden = last_hidden_ea_layer[None].repeat(1, K, 1)  # [1, K, H]
+        self.current_layer_fan_out = 1
+        self.current_layer_scores = layer1_scores
+        self.current_layer_local_scores = layer1_scores
+        self.current_tree_mask_for_topk_loop = None
+
+        self.cnet_step = 0
+        self.pending_k = K  # first expansion has no earlier decision; same default as topK_genrate
+        self.mode = 0  # always start each cycle in width mode
+        self.decision_pending = False
+
+        _ev1 = torch.cuda.Event(enable_timing=True); _ev1.record(); _ev1.synchronize()
+        self.time += _ev0.elapsed_time(_ev1) / 1000.0
+
+    # -----------------------------------------------------------------------
+    # Gym interface
+    # -----------------------------------------------------------------------
+
+    @torch.no_grad()
+    def reset(self, seed=None, options=None):
+        super().reset(seed=seed)
+        if self.finished_overall_generation:
+            self.current_episode_rewards = []
+
+            _current_input_ids_tensor = random.choice(self.input_ids_list)
+            self.current_input_ids = _current_input_ids_tensor.clone().to(self.device)
+            self.input_len = self.current_input_ids.shape[1]
+
+            self.model.ea_layer.reset_kv()
+
+            if hasattr(self.model, "past_key_values") and self.model.past_key_values is not None:
+                reset_past_key_values(self.model.past_key_values)
+                self.past_key_values = self.model.past_key_values
+                self.past_key_values_data = self.model.past_key_values_data
+                self.current_length_data = self.model.current_length_data
+                self.current_length_data.zero_()
+            else:
+                (self.past_key_values, self.past_key_values_data, self.current_length_data) = initialize_past_key_values(
+                    self.model.base_model, max_length=2048
+                )
+                self.model.past_key_values = self.past_key_values
+                self.model.past_key_values_data = self.past_key_values_data
+                self.model.current_length_data = self.current_length_data
+
+            reset_tree_mode(self.model)
+
+            outputs, orig, hidden_states = self.model(
+                self.current_input_ids, past_key_values=self.past_key_values, output_orig=True
+            )
+            if self.model.use_eagle3:
+                ea_device = self.model.ea_layer.lm_head.weight.device
+                if outputs["hidden_states"][0].device != ea_device:
+                    outputs["hidden_states"] = [x.to(ea_device) for x in outputs["hidden_states"]]
+                hidden_states = torch.cat(outputs["hidden_states"], dim=-1)
+            next_token_sampled = torch.argmax(orig[:, -1])[None, None]
+
+            self.current_length_data.fill_(self.current_input_ids.shape[1])
+            self.new_token_count = 0
+            torch.cuda.synchronize()
+            self._prepare_for_next_topk_cycle(hidden_states, next_token_sampled)
+            self.finished_overall_generation = False
+        else:
+            self._prepare_for_next_topk_cycle(self.accepted_hidden_state_base_for_next_topk, self.next_token_sampled_for_next_topk)
+
+        # The agent decides at every depth, as topK_genrate launches the width policy from
+        # cnet_step 0 (layer 0 itself is expanded at top_k, pending_k's default)
+        return self._get_obs(), self._get_info()
+
+    @torch.no_grad()
+    def step(self, action):
+        # Stop checks as evaluation's eagenerate: the <|eot_id|> check only for Llama-3 (is_llama3)
+        if not hasattr(self, "_stop_token_id"):
+            _tok = self.model.tokenizer
+            self._stop_token_id = (_tok.convert_tokens_to_ids("<|eot_id|>")
+                                   if _tok and "<|eot_id|>" in _tok.get_vocab() else -1)
+        stop_token_id = self._stop_token_id
+
+        self.base_reward = 0
+        reward = 0
+        terminated = False
+        truncated = False
+        info = {}
+
+        # ------------------------------------------------------------------
+        # WIDTH step (mode == 0): decide how many nodes to expand
+        # ------------------------------------------------------------------
+        # One layer ahead (matches topK_genrate's launch()/result()): this step expands a layer
+        # with the width chosen at the previous width step, and `action` picks the next
+        # layer's width (0 = stop after this layer).
+        if self.mode == 0:
+            k = self.pending_k
+            self.pending_k = H_MAP[int(action)]
+            if args.no_pipeline:
+                k = self.pending_k  # sequential: `action` is this layer's width
+            depth_reached = (self.cnet_step >= self.model.ea_layer.depth)
+
+            dt = getattr(self, "decision_timers", None)
+            if args.no_pipeline and k == 0 and dt is not None:  # cost of the stop decision
+                _ev0 = torch.cuda.Event(enable_timing=True); _ev0.record()
+                dt["width"].launch_scores(self.current_layer_scores, self.current_layer_local_scores,
+                                          (self.cnet_step, self.len_posi_for_topk_loop, self.total_candidates))
+                dt["width"].result()
+                _ev1 = torch.cuda.Event(enable_timing=True); _ev1.record(); _ev1.synchronize()
+                self.time += _ev0.elapsed_time(_ev1) / 1000.0
+
+            if k > 0 and not depth_reached:
+                # ----- expand tree by one layer -----
+                _ev0 = torch.cuda.Event(enable_timing=True); _ev0.record()
+
+                # Decision cost: the width decision inference makes here (topK_genrate's one-ahead
+                # result()/launch() through the same CUDA-graphed actor); its output is discarded,
+                # the action used is SB3's `action`
+                dt = getattr(self, "decision_timers", None)
+                if dt is not None and args.no_pipeline:  # decide this layer's width and wait, then expand
+                    dt["width"].launch_scores(self.current_layer_scores, self.current_layer_local_scores,
+                                              (self.cnet_step, self.len_posi_for_topk_loop, self.total_candidates))
+                    dt["width"].result()
+                elif dt is not None:
+                    if self.decision_pending:
+                        dt["width"].result()
+                        self.decision_pending = False
+                    if self.cnet_step < self.model.ea_layer.depth - 1:
+                        dt["width"].launch_scores(self.current_layer_scores, self.current_layer_local_scores,
+                                                  (self.cnet_step, self.len_posi_for_topk_loop, self.total_candidates))
+                        self.decision_pending = True
+
+                n_curr = self.current_layer_scores.shape[0]
+                sel_idx        = torch.topk(self.current_layer_scores, k, dim=-1).indices  # [k]
+                parent_in_prev = sel_idx // self.current_layer_fan_out                      # [k]
+                next_ea_hidden = self.current_ea_out_hidden[:, parent_in_prev]              # [1, k, H]
+
+                draft_ids_sel = self.current_ea_topk_draft_ids.view(-1)[sel_idx]  # [k]
+                if self.model.ea_layer.config.vocab_size == self.model.ea_layer.config.draft_vocab_size:
+                    next_ea_ids = draft_ids_sel[None]
+                else:
+                    next_ea_ids = (draft_ids_sel + self.model.ea_layer.d2t[draft_ids_sel])[None]
+
+                if self.current_tree_mask_for_topk_loop is None:
+                    new_tree_mask = torch.eye(k, device=self.device)[None, None]
+                else:
+                    new_tree_mask = torch.cat(
+                        [self.current_tree_mask_for_topk_loop[:, :, parent_in_prev],
+                         torch.eye(k, device=self.device)[None, None]], dim=3)
+                self.current_tree_mask_for_topk_loop = new_tree_mask
+
+                self.model.ea_layer.tree_mask = new_tree_mask
+                pos_ids = self.len_posi_for_topk_loop + torch.zeros(k, device=self.device, dtype=torch.long)
+
+                out_hidden, new_past_kv = self.model.ea_layer(
+                    next_ea_hidden, input_ids=next_ea_ids,
+                    past_key_values=self.current_past_key_values_ealayer,
+                    position_ids=pos_ids, use_cache=True,
+                )
+                self.len_posi_for_topk_loop += 1
+                self.current_past_key_values_ealayer = new_past_kv
+
+                last_headout = self.model.ea_layer.lm_head(self.model.ea_layer.norm(out_hidden[0]))
+                last_p = self.model.ea_layer.logsoftmax(last_headout)  # [k, vocab]
+                top = torch.topk(last_p, k, dim=-1)
+                topk_index, topk_p = top.indices, top.values           # [k, k] each
+
+                parent_scores = self.current_layer_scores[sel_idx]  # [k]
+                cu_scores     = topk_p + parent_scores[:, None]     # [k, k]
+
+                if self.model.ea_layer.config.vocab_size == self.model.ea_layer.config.draft_vocab_size:
+                    self.ss_token_list.append(topk_index)
+                else:
+                    self.ss_token_list.append(topk_index + self.model.ea_layer.d2t[topk_index])
+                self.scores_list.append(cu_scores)
+
+                sel_abs = self.total_candidates - n_curr + 1 + sel_idx  # [k] 1-indexed
+                self.flat_parents_list.append(sel_abs.repeat_interleave(k))
+                self.total_candidates += k * k
+
+                self.current_layer_scores       = cu_scores.view(-1)   # [k²]
+                self.current_layer_local_scores = topk_p.view(-1)      # [k²]
+                self.current_ea_out_hidden      = out_hidden            # [1, k, H]
+                self.current_ea_topk_draft_ids  = topk_index           # [k, k]
+                self.current_layer_fan_out      = k
+                self.cnet_step += 1
+
+                _ev1 = torch.cuda.Event(enable_timing=True); _ev1.record(); _ev1.synchronize()
+                self.time += _ev0.elapsed_time(_ev1) / 1000.0
+
+            if self.pending_k == 0 or self.cnet_step >= self.model.ea_layer.depth:
+                # No next layer → switch to size mode; otherwise stay in width mode
+                self.mode = 1
+
+            info = self._get_info()
+            info.update({
+                'token_right': 0.0,
+                't_draft': self.time,
+                'base_reward': 0.0,
+                'action': action,
+                'current_seq_len': self.current_input_ids.shape[1] if self.current_input_ids is not None else 0,
+                'reward_current_step': 0.0,
+            })
+            return self._get_obs(), 0.0, False, False, info
+
+        # ------------------------------------------------------------------
+        # SIZE step (mode == 1): choose total_tokens and run verification
+        # ------------------------------------------------------------------
+        else:
+            _ev0 = torch.cuda.Event(enable_timing=True); _ev0.record()
+
+            # Decision cost: the size decision inference makes here (topK_genrate's size obs and
+            # synchronous graphed actor); its output is discarded, the action used is SB3's `action`
+            dt = getattr(self, "decision_timers", None)
+            if dt is not None:
+                if self.decision_pending:
+                    dt["width"].result()
+                    self.decision_pending = False
+                _sf = torch.cat([s.reshape(-1) for s in self.scores_list])
+                _so = torch.zeros(202 + len(SIZE_MAP), dtype=torch.float32, device=self.device)
+                _n = min(_sf.shape[0], 200)
+                _top = torch.topk(_sf.float(), _n).values
+                _so[:_n] = _top
+                _so[200] = self.cnet_step
+                _so[201] = self.input_len
+                _ex = torch.zeros(200, dtype=torch.float32, device=self.device)
+                _ex[:_n] = _top.exp()
+                _so[202:] = torch.cumsum(_ex, 0)[[T - 1 for T in SIZE_MAP]]
+                dt["size"](_so.unsqueeze(0))
+
+            total_tokens = SIZE_MAP[int(action)]
+
+            _scores_cat_list   = torch.cat([s.reshape(-1) for s in self.scores_list])
+            _ss_token_cat_list = torch.cat([s.reshape(-1) for s in self.ss_token_list])
+
+            _actual_total_tokens = min(_ss_token_cat_list.shape[0], total_tokens)
+
+            top_scores_indices        = torch.topk(_scores_cat_list, _actual_total_tokens, dim=-1).indices
+            top_scores_indices_sorted = torch.sort(top_scores_indices).values
+
+            _draft_tokens_flat = _ss_token_cat_list[top_scores_indices_sorted]
+            self.finalized_draft_tokens = torch.cat(
+                (self.current_sample_token_for_topk.to(self.device), _draft_tokens_flat), dim=0
+            ).unsqueeze(0)
+
+            _flat_parents       = torch.cat(self.flat_parents_list, dim=0)
+            _draft_parents_flat = _flat_parents[top_scores_indices_sorted].long()
+
+            _mask_index = torch.searchsorted(top_scores_indices_sorted, _draft_parents_flat - 1, right=False)
+            _mask_index[_draft_parents_flat == 0] = -1
+            _mask_index = _mask_index + 1
+            _mask_index_list_local = _mask_index.tolist()
+
+            _tree_mask_bool = torch.eye(_actual_total_tokens + 1).bool()
+            _tree_mask_bool[:, 0] = True
+            for i in range(_actual_total_tokens):
+                _tree_mask_bool[i + 1].add_(_tree_mask_bool[_mask_index_list_local[i]])
+
+            self.finalized_tree_mask         = _tree_mask_bool.float()[None, None]
+            self.finalized_tree_position_ids = torch.sum(_tree_mask_bool, dim=1) - 1
+            max_depth    = torch.max(self.finalized_tree_position_ids) + 1
+            noleaf_index = torch.unique(_mask_index).tolist()
+            noleaf_num   = len(noleaf_index) - 1
+            leaf_num     = _actual_total_tokens - noleaf_num
+
+            retrieve_indices = torch.zeros(leaf_num, max_depth.item(), dtype=torch.long) - 1
+            retrieve_indices = retrieve_indices.tolist()
+
+            rid = 0
+            position_ids_list = self.finalized_tree_position_ids.tolist()
+
+            for i in range(_actual_total_tokens + 1):
+                if i not in noleaf_index:
+                    cid   = i
+                    depth = position_ids_list[i]
+                    for j in reversed(range(depth + 1)):
+                        retrieve_indices[rid][j] = cid
+                        cid = _mask_index_list_local[cid - 1]
+                    rid += 1
+
+            if self.logits_processor is not None:
+                maxitem = _actual_total_tokens + 5
+
+                def custom_sort(lst):
+                    return [lst[i] if lst[i] >= 0 else maxitem for i in range(len(lst))]
+
+                retrieve_indices = sorted(retrieve_indices, key=custom_sort)
+
+            retrieve_indices = torch.tensor(retrieve_indices, dtype=torch.long)
+            del _mask_index, _mask_index_list_local, noleaf_index, noleaf_num, leaf_num, max_depth, rid
+
+            self.finalized_retrieve_indices = retrieve_indices
+
+            # --- Main model verification ---
+            self.model.base_model.model.tree_mask = self.finalized_tree_mask.to(self.device)
+            _final_drafts = self.finalized_draft_tokens.to(self.device)
+
+            logits_verify, hidden_state_new_verify, _ = tree_decoding(
+                self.model, _final_drafts, self.past_key_values,
+                self.finalized_tree_position_ids.to(self.device),
+                self.current_input_ids,
+                self.finalized_retrieve_indices.to(self.device)
+            )
+
+            # --- Evaluate posterior ---
+            padding_verify           = (torch.zeros(1, 1, dtype=torch.long, device=self.device) - 1)
+            draft_tokens_padded_verify = torch.cat((_final_drafts, padding_verify), dim=1)
+            _candidates_verify       = draft_tokens_padded_verify[0, self.finalized_retrieve_indices]
+
+            best_candidate_idx, accept_length, sample_p = evaluate_posterior(
+                logits_verify, _candidates_verify, self.logits_processor
+            )
+            self.accept_length = accept_length
+
+            # --- Update main state ---
+            prev_input_len           = self.current_input_ids.shape[1]
+            accepted_tokens_sequence = _candidates_verify[best_candidate_idx, :self.accept_length + 1]
+            self.current_input_ids   = torch.cat(
+                (self.current_input_ids, accepted_tokens_sequence.unsqueeze(0).to(self.current_input_ids.device)), dim=-1
+            )
+
+            select_indices = (
+                self.finalized_retrieve_indices[best_candidate_idx, : self.accept_length + 1] + prev_input_len
+            )
+            for past_key_values_data in self.past_key_values_data:
+                tgt = past_key_values_data[..., select_indices.to(past_key_values_data.device), :]
+                dst = past_key_values_data[..., prev_input_len : prev_input_len + tgt.shape[-2], :]
+                dst.copy_(tgt, non_blocking=True)
+            self.current_length_data.fill_(self.current_input_ids.shape[1])
+            self.new_token_count += accepted_tokens_sequence.shape[0]
+
+            # --- Prepare for next cycle ---
+            retrieve_hidden_state_new = hidden_state_new_verify[:, self.finalized_retrieve_indices]
+            accepted_hidden_state_base_for_next_topk = retrieve_hidden_state_new[
+                :, best_candidate_idx, : self.accept_length + 1
+            ]
+            next_token_sampled_for_next_topk        = torch.argmax(sample_p)[None, None]
+            self.accepted_hidden_state_base_for_next_topk = accepted_hidden_state_base_for_next_topk
+            self.next_token_sampled_for_next_topk         = next_token_sampled_for_next_topk
+
+            # stop checks sync on the generated ids, as eagenerate's do every cycle
+            if stop_token_id != -1 and stop_token_id in self.current_input_ids[0, self.input_len:].tolist():
+                self.finished_overall_generation = True
+            if self.model.tokenizer and self.model.tokenizer.eos_token_id in self.current_input_ids[0, self.input_len:].tolist():
+                self.finished_overall_generation = True
+            # eagenerate's limits at evaluation (max_new_tokens=512, max_length=2048 - total_tokens - 10)
+            if self.current_input_ids.shape[1] > 2048 - self.model.ea_layer.total_tokens - 10:
+                self.finished_overall_generation = True
+            if self.new_token_count > 512:
+                self.finished_overall_generation = True
+
+            # timed through the KV-cache update, hidden-state gather and stop checks, which
+            # inference also pays every cycle
+            _ev1 = torch.cuda.Event(enable_timing=True); _ev1.record(); _ev1.synchronize()
+            self.time += _ev0.elapsed_time(_ev1) / 1000.0
+
+            reward           = (self.accept_length + 1) / (self.time * 100)
+            self.base_reward = reward
+            self.current_episode_rewards.append(reward)
+            terminated = True
+
+            info = self._get_info()
+            info.update({
+                'token_right': float(self.accept_length + 1),
+                't_draft': self.time,
+                'base_reward': self.base_reward,
+                'total_token_chosen_action': total_tokens,
+                'action': action,
+                'current_seq_len': self.current_input_ids.shape[1] if self.current_input_ids is not None else 0,
+                'reward_current_step': reward,
+            })
+
+            if self.current_episode_rewards:
+                info['avg_episode_reward_per_step'] = self.current_episode_rewards
+
+            return self._get_obs(), reward, terminated, truncated, info
+
+    def render(self):
+        pass
+
+    def close(self):
+        pass
+
+if __name__ == '__main__':
+    print(args)
+
+    run = wandb.init(
+        project="speculative-decoding-rl",
+        config=args,
+        sync_tensorboard=True,
+        monitor_gym=True,
+        save_code=True,
+    )
+
+    model = EaModel.from_pretrained(
+        base_model_path=args.base_model_path,
+        ea_model_path=args.ea_model_path,
+        torch_dtype=getattr(torch, args.torch_dtype),
+        low_cpu_mem_usage=True,
+        depth=args.max_depth,
+        top_k=args.beam_width,
+        total_token=args.total_tokens,
+        use_eagle3=True,
+        use_dyn_len=False,
+        **({"device_map": args.device_map} if args.device_map else {}),
+    )
+    if not args.device_map:
+        model = model.to("cuda")
+    model.eval()
+    model.ea_layer.size_map = SIZE_MAP  # size-policy obs budgets used by topK_genrate (validation)
+    model.ea_layer.no_pipeline = args.no_pipeline  # topK_genrate's width path in validation
+    tokenizer = model.get_tokenizer()
+
+    # Load dataset
+    input_ids_list = []
+    datasets = []
+    datasets.append(args.dataset_train)
+    for ds1 in datasets:
+        dataset_path = os.path.join(args.data_dir, ds1, "question.jsonl")
+        with open(dataset_path, "r") as f:
+            for index, line in enumerate(f):
+                data = json.loads(line)
+                messages = [
+                    {"role": "system",
+                    "content": "You are a helpful, respectful and honest assistant. Always answer as helpfully as possible, while being safe.  Your answers should not include any harmful, unethical, racist, sexist, toxic, dangerous, or illegal content. Please ensure that your responses are socially unbiased and positive in nature.\n\nIf a question does not make any sense, or is not factually coherent, explain why instead of answering something not correct. If you don't know the answer to a question, please don't share false information."},
+                    {"role": "user", "content": data["turns"][0]}
+                ]
+                if args.use_reference:
+                    messages.append({"role": "assistant", "content": data["reference"][0]})
+                    prompt_start = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
+                    input_ids = tokenizer.encode(prompt_start, add_special_tokens=False, return_tensors="pt")
+                    input_ids = input_ids[:, :1748]
+                    if index == 0:
+                        print(prompt_start)
+                elif tokenizer.chat_template is None:  # e.g. Vicuna: same prompt as gen_ea_answer_vicuna.py
+                    from fastchat.model import get_conversation_template
+                    conv = get_conversation_template("vicuna")
+                    conv.append_message(conv.roles[0], data["turns"][0])
+                    conv.append_message(conv.roles[1], None)
+                    input_ids = tokenizer([conv.get_prompt()], return_tensors="pt").input_ids
+                    if input_ids.shape[1] > 1748:
+                        continue
+                else:
+                    prompt_start = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True,
+                                                                 enable_thinking=False)  # Qwen3 (as eval); ignored by others
+                    prompt_start = re.sub(r"Current date: \d{4}-\d{2}-\d{2}", "Current date: 2026-01-01", prompt_start)  # gpt-oss template stamps today's date; pin it
+                    if args.no_reasoning and "# Valid channels:" in prompt_start:  # gpt-oss harmony prompt: skip reasoning
+                        prompt_start += "<|channel|>analysis<|message|><|end|><|start|>assistant<|channel|>final<|message|>"
+                    input_ids = tokenizer.encode(prompt_start, add_special_tokens=False, return_tensors="pt")
+                    if input_ids.shape[1] > 1748:
+                        continue
+                input_ids_list.append(input_ids)
+
+    # Split into train / val (fixed seed for reproducibility)
+    _rng = random.Random(42)
+    _val_indices = set(_rng.sample(range(len(input_ids_list)), min(args.n_val, len(input_ids_list))))
+    val_ids_list   = [ids for i, ids in enumerate(input_ids_list) if i in _val_indices]
+    train_ids_list = [ids for i, ids in enumerate(input_ids_list) if i not in _val_indices]
+    print(f"Dataset split: {len(train_ids_list)} train, {len(val_ids_list)} val prompts")
+
+    # Initialize Environment
+    logits_processor = None
+    env = SpeculativeDecodingEnv(model, logits_processor, train_ids_list)
+
+    vec_env  = DummyVecEnv([lambda: env])
+    vec_norm = VecNormalize(vec_env, norm_obs=True, norm_reward=False, clip_obs=10.0)
+
+    # Policy kwargs for JointActorCriticPolicy
+    policy_kwargs = dict(
+        width_pi_arch  = args.width_pi_arch,
+        size_pi_arch   = args.size_pi_arch,
+        critic_vf_arch = args.vf_arch,
+    )
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    args.warmup_timesteps = 0.01 * args.total_timesteps
+    learning_rate_schedule = adawm_schedule(
+        args.lr,
+        args.warmup_timesteps,
+        args.total_timesteps
+    )
+
+    # Always train from scratch for the joint model
+    model_rl = MAPPO(
+        JointActorCriticPolicy,
+        vec_norm,
+        policy_kwargs=policy_kwargs,
+        verbose=1,
+        n_steps=args.n_steps,
+        batch_size=args.batch_size,
+        n_epochs=args.n_epochs,
+        gamma=args.gamma,
+        clip_range=args.clip_range,
+        clip_range_vf=args.clip_range_vf,
+        vf_coef=args.vf_coef,
+        tensorboard_log=os.path.join(args.save_path, "ppo_speculative_tensorboard"),
+        device=device,
+        ent_coef=args.ent_coef,
+        learning_rate=learning_rate_schedule,
+        per_agent_adv_norm=not args.no_per_agent_adv_norm,
+        value_norm=not args.no_value_norm,
+    )
+
+    # Charge the agents' decision cost in the reward: graphed copies of the actors, as inference
+    # uses them, run inside the env's timed regions. The graphs read the live policy weights; their
+    # cost doesn't depend on the weights or the normalisation stats, so they are captured once.
+    if not args.no_decision_cost:
+        with torch.no_grad():
+            _wt = _PolicyWrapper(model_rl.policy, vec_norm.obs_rms).to(device); _wt.capture(device)
+            _wt.capture_scores(device, [k * k for k in H_MAP if k] + [k for k in H_MAP if k])  # as evaluation
+            _st = _SizePolicyWrapper(model_rl.policy, vec_norm.obs_rms).to(device); _st.capture(device)
+        env.decision_timers = {"width": _wt, "size": _st}
+
+    custom_tensorboard_callback = CustomTensorboardCallback(
+        save_freq=args.eval_freq, model=model, val_ids_list=val_ids_list, vec_norm=vec_norm, verbose=1
+    )
+    wandb_callback = WandbCallback(
+        gradient_save_freq=0,
+        verbose=2,
+    )
+    callback_list = CallbackList([custom_tensorboard_callback, wandb_callback])
+    print("\nStarting RL training with joint width+size policy...")
+    model_rl.learn(
+        total_timesteps=args.total_timesteps,
+        progress_bar=True,
+        callback=callback_list
+    )
+    print("RL training finished.")
+    run.finish()
+    final_path = os.path.join(args.save_path, "ppo_joint_width_size_controller")
+    model_rl.save(final_path)
+    print("Model saved.")
+    env.close()
