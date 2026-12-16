@@ -219,6 +219,7 @@ def get_model_answers(
             messages = []
             turns = []
             idxs = []
+            dyn_depths, dyn_tokens = [], []
             new_tokens = []
             wall_time = []
             for j in range(1):
@@ -238,12 +239,15 @@ def get_model_answers(
                 torch.cuda.synchronize()
                 start_time = time.time()
 
-                output_ids, new_token, idx, _ = model.eagenerate_with_eye(
+                output_ids, new_token, idx, action_length = model.eagenerate_with_eye(
                     torch.as_tensor(input_ids).cuda(),
                     temperature=temperature,
                     log=True,
                     is_llama3=True,
                 )
+                # per-cycle tree logging (for tree-pattern plots): RADAR idx = 1 + #expansion steps -> same as cnet_step; T fixed = total_token - 1
+                dyn_depths.extend(int(a) - 1 for a in action_length)
+                dyn_tokens.extend([model.ea_layer.total_tokens] * len(action_length))
                 torch.cuda.synchronize()
                 total_time = time.time() - start_time
                 output_ids = output_ids[0][len(input_ids[0]):]
@@ -286,7 +290,7 @@ def get_model_answers(
                     "content": output
                 })
             # torch.cuda.empty_cache()
-            choices.append({"index": i, "turns": turns, "idxs": idxs, "new_tokens": new_tokens, "wall_time": wall_time})
+            choices.append({"index": i, "turns": turns, "idxs": idxs, "new_tokens": new_tokens, "wall_time": wall_time, "dyn_depths": dyn_depths, "dyn_tokens": dyn_tokens})
 
         # Dump answers
         os.makedirs(os.path.dirname(answer_file), exist_ok=True)
