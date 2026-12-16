@@ -27,6 +27,7 @@ model = EaModel.from_pretrained(
     torch_dtype=torch.float16, low_cpu_mem_usage=True,
     depth=7, top_k=10, total_token=60, use_eagle3=True,
 ).cuda().eval()
+model.ea_layer.init_tree()  # tree_mask_init is a plain tensor: rebuild it on the GPU after .cuda()
 tok = model.get_tokenizer()
 ids = tok("Write a short poem about the ocean.", return_tensors="pt").input_ids.cuda()
 for _ in range(3):
@@ -46,6 +47,7 @@ avg_wall = sum(walls[4:]) / len(walls[4:])
 # Draft-model forward: one topK_genrate step (depth=1) after a base forward for hidden states.
 ea_fwd = []
 with torch.no_grad():
+    model.base_model.model.tree_mask = None  # drop the stale tree mask left by eagenerate
     outs = model.base_model(ids, output_hidden_states=True, use_cache=True)
     hidden = outs[0] if isinstance(outs, tuple) else outs.logits  # fallback
     # Prefer last hidden if available

@@ -677,8 +677,18 @@ class EaModel(nn.Module):
         with open(configpath) as f:
             _con = json.load(f)
         _arch = (_con.get("architectures") or [""])[0]
-        if _arch.endswith("ForCausalLM") and "Eagle" not in _arch and _con.get("num_hidden_layers", 1) > 1:
-            ea_layer_state_dict = {}  # standalone LM drafter: StandaloneDraftModel loads its own (possibly sharded) weights
+        _looks_standalone = _arch.endswith("ForCausalLM") and "Eagle" not in _arch and _con.get("num_hidden_layers", 1) > 1
+        if _looks_standalone:
+            # Some EAGLE heads (e.g. yuhuili/EAGLE3-Vicuna1.3-13B) ship the target's config; they are told apart from a
+            # real small-LM drafter by an EAGLE pytorch_model.bin containing fc.weight.
+            try:
+                _p = os.path.join(ea_model_path, "pytorch_model.bin")
+                if not os.path.exists(_p):
+                    _p = hf_hub_download(ea_model_path, "pytorch_model.bin")
+                _sd = torch.load(_p, map_location=base_model.device)
+                ea_layer_state_dict = _sd if "fc.weight" in _sd else {}
+            except Exception:
+                ea_layer_state_dict = {}  # standalone LM drafter: StandaloneDraftModel loads its own (possibly sharded) weights
         else:
           try:
             load_model_path = os.path.join(ea_model_path, "pytorch_model.bin")

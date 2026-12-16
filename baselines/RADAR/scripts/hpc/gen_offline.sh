@@ -27,19 +27,32 @@ if [ -d "$SAVE" ] && [ -n "$(ls -A "$SAVE" 2>/dev/null)" ]; then
     exit 0
 fi
 
-$PY -m $MOD \
-    --bench-name shareGPT \
-    --question-begin 0 \
-    --question-end 1000 \
-    --depth 7 \
-    --top-k 10 \
-    --total-token 60 \
-    --temperature 1.0 \
-    --num-gpus-per-model 1 \
-    --num-gpus-total 1 \
-    --base-model-path "$BASE" \
-    --ea-model-path "$DRAFT" \
-    --model-id "$MID" \
-    --answer-file "output/shareGPT/${MID}-offline.jsonl" \
-    --save-dataset "$SAVE"
+# Chunked + resumable: the dataset is only written at the end of a run, so a cancelled job used to lose everything.
+CHUNK=${CHUNK:-250}
+for ((b=0; b<1000; b+=CHUNK)); do
+    e=$((b+CHUNK)); PART="${SAVE}_part${b}"
+    if [ -d "$PART" ] && [ -n "$(ls -A "$PART" 2>/dev/null)" ]; then echo "SKIP chunk $b-$e (done)"; continue; fi
+    $PY -m $MOD \
+        --bench-name shareGPT \
+        --question-begin $b \
+        --question-end $e \
+        --depth 7 \
+        --top-k 10 \
+        --total-token 60 \
+        --temperature 1.0 \
+        --num-gpus-per-model 1 \
+        --num-gpus-total 1 \
+        --base-model-path "$BASE" \
+        --ea-model-path "$DRAFT" \
+        --model-id "$MID" \
+        --answer-file "output/shareGPT/${MID}-offline-${b}.jsonl" \
+        --save-dataset "$PART"
+done
+$PY - <<PYEOF
+import glob
+from datasets import load_from_disk, concatenate_datasets, DatasetDict
+parts = [load_from_disk(p) for p in sorted(glob.glob("${SAVE}_part*"), key=lambda x: int(x.rsplit("part", 1)[1]))]
+DatasetDict({k: concatenate_datasets([d[k] for d in parts]) for k in ("train", "test")}).save_to_disk("$SAVE")
+print("merged", len(parts), "chunks ->", "$SAVE")
+PYEOF
 echo "ALL_DONE $(date)"
