@@ -452,6 +452,8 @@ if __name__ == '__main__':
         print("Please check the 'dataset_path' in your config file and ensure it's correct relative to the project root.")
         exit(1)
     
+    if not isinstance(ReplayDataset, datasets.DatasetDict):  # the vicuna generator saves an unsplit Dataset
+        ReplayDataset = ReplayDataset.train_test_split(test_size=0.2, seed=0)
     train_dataset = SharedStatesDataset(ReplayDataset["train"], max_len=max_len)
     test_dataset = SharedStatesDataset(ReplayDataset["test"], max_len=max_len)
     

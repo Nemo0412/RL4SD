@@ -28,9 +28,9 @@ if [ -d "$SAVE" ] && [ -n "$(ls -A "$SAVE" 2>/dev/null)" ]; then
 fi
 
 # Chunked + resumable: the dataset is only written at the end of a run, so a cancelled job used to lose everything.
-CHUNK=${CHUNK:-250}
-for ((b=0; b<1000; b+=CHUNK)); do
-    e=$((b+CHUNK)); PART="${SAVE}_part${b}"
+CHUNK=${CHUNK:-250}; START=${START:-0}
+for ((b=START; b<1000; b+=CHUNK)); do
+    e=$((b+CHUNK)); [ $e -gt 1000 ] && e=1000; PART="${SAVE}_part${b}"
     if [ -d "$PART" ] && [ -n "$(ls -A "$PART" 2>/dev/null)" ]; then echo "SKIP chunk $b-$e (done)"; continue; fi
     $PY -m $MOD \
         --bench-name shareGPT \
