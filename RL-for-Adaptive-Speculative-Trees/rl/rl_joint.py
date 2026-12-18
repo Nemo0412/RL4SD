@@ -563,7 +563,7 @@ class CustomTensorboardCallback(BaseCallback):
         self._size_action_pct_history = [[] for _ in range(len(SIZE_MAP))]
 
     def _on_training_start(self) -> None:
-        if args.val_at_start:  # default-tree reference at step 0 (off by default)
+        if args.val_at_start and not args.rl_checkpoint_path:  # default-tree reference at step 0 (off by default)
             self._run_validation()
 
     @torch.no_grad()
@@ -1429,26 +1429,31 @@ if __name__ == '__main__':
         args.total_timesteps
     )
 
-    # Always train from scratch for the joint model
-    model_rl = MAPPO(
-        JointActorCriticPolicy,
-        vec_norm,
-        policy_kwargs=policy_kwargs,
-        verbose=1,
-        n_steps=args.n_steps,
-        batch_size=args.batch_size,
-        n_epochs=args.n_epochs,
-        gamma=args.gamma,
-        clip_range=args.clip_range,
-        clip_range_vf=args.clip_range_vf,
-        vf_coef=args.vf_coef,
-        tensorboard_log=os.path.join(args.save_path, "ppo_speculative_tensorboard"),
-        device=device,
-        ent_coef=args.ent_coef,
-        learning_rate=learning_rate_schedule,
-        per_agent_adv_norm=not args.no_per_agent_adv_norm,
-        value_norm=not args.no_value_norm,
-    )
+    if args.rl_checkpoint_path:
+        vec_norm = VecNormalize.load(args.rl_checkpoint_path[:-len(".zip")] + "_vecnorm.pkl", vec_env)
+        model_rl = MAPPO.load(args.rl_checkpoint_path, env=vec_norm, device=device,
+                              custom_objects={"learning_rate": learning_rate_schedule, "lr_schedule": learning_rate_schedule})
+        print(f"Resumed from {args.rl_checkpoint_path} at step {model_rl.num_timesteps}")
+    else:
+        model_rl = MAPPO(
+            JointActorCriticPolicy,
+            vec_norm,
+            policy_kwargs=policy_kwargs,
+            verbose=1,
+            n_steps=args.n_steps,
+            batch_size=args.batch_size,
+            n_epochs=args.n_epochs,
+            gamma=args.gamma,
+            clip_range=args.clip_range,
+            clip_range_vf=args.clip_range_vf,
+            vf_coef=args.vf_coef,
+            tensorboard_log=os.path.join(args.save_path, "ppo_speculative_tensorboard"),
+            device=device,
+            ent_coef=args.ent_coef,
+            learning_rate=learning_rate_schedule,
+            per_agent_adv_norm=not args.no_per_agent_adv_norm,
+            value_norm=not args.no_value_norm,
+        )
 
     # Charge the agents' decision cost in the reward: graphed copies of the actors, as inference
     # uses them, run inside the env's timed regions. The graphs read the live policy weights; their
@@ -1463,6 +1468,7 @@ if __name__ == '__main__':
     custom_tensorboard_callback = CustomTensorboardCallback(
         save_freq=args.eval_freq, model=model, val_ids_list=val_ids_list, vec_norm=vec_norm, verbose=1
     )
+    custom_tensorboard_callback.last_saved_timestep = model_rl.num_timesteps
     wandb_callback = WandbCallback(
         gradient_save_freq=0,
         verbose=2,
@@ -1470,7 +1476,8 @@ if __name__ == '__main__':
     callback_list = CallbackList([custom_tensorboard_callback, wandb_callback])
     print("\nStarting RL training with joint width+size policy...")
     model_rl.learn(
-        total_timesteps=args.total_timesteps,
+        total_timesteps=args.total_timesteps - model_rl.num_timesteps,  # SB3 adds num_timesteps back when not resetting
+        reset_num_timesteps=not args.rl_checkpoint_path,
         progress_bar=True,
         callback=callback_list
     )
