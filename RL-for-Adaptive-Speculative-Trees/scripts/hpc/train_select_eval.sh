@@ -12,6 +12,7 @@
 set -e
 NAME=$1; FAMILY=$2; BASE=$3; DRAFT=$4; shift 4
 source scripts/hpc/env.sh
+source scripts/hpc/resume.sh
 ck=checkpoints/${NAME}_joint
 mkdir -p $ck
 
@@ -50,6 +51,6 @@ for b in ${BENCHES:-mt_bench gsm8k humaneval}; do
     $PY -m eagle.evaluation.gen_ea_answer_$FAMILY --bench-name $b --temperature 0 --seed 0 --num-choices 1 \
         --base-model-path $BASE --ea-model-path $DRAFT \
         --depth 10 --top-k 10 --total-token 200 --use_dyn_joint --joint_model $P \
-        $EVAL_ARGS --answer-file $f.tmp > $f.log 2>&1 && mv $f.tmp $f || echo "FAILED eval $b"
+        $EVAL_ARGS $(qbegin $f.tmp $b) --answer-file $f.tmp > $f.log 2>&1 && mv $f.tmp $f || echo "FAILED eval $b"
 done
 echo "ALL_DONE $(date)"

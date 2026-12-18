@@ -18,6 +18,7 @@
 #   bash scripts/eval/eval.sh qwen3 Qwen/Qwen3-8B AngelSlim/Qwen3-8B_eagle3 \
 #        checkpoints/qwen3_8b_joint/ppo_speculative_decoder_controller_step_240000.zip qwen3_8b_joint
 set -e
+source scripts/hpc/resume.sh
 FAMILY=$1; BASE=$2; DRAFT=$3; POLICY=$4; TAG=$5; SEEDS=${6-"0 1 2 3 4"}; GPU=${7:-0}
 if [ "$POLICY" = none ]; then
     TREE="--depth 8 --top-k 10 --total-token 60"
@@ -31,7 +32,7 @@ run() {  # bench temperature seed answer_file
     mkdir -p "$(dirname "$4")"
     CUDA_VISIBLE_DEVICES=$GPU ${PY:-python} -m eagle.evaluation.gen_ea_answer_$FAMILY --bench-name $1 \
         --temperature $2 --seed $3 --num-choices 1 --base-model-path $BASE --ea-model-path $DRAFT $TREE \
-        --answer-file $4.tmp && mv $4.tmp $4
+        $(qbegin $4.tmp $1) --answer-file $4.tmp && mv $4.tmp $4
 }
 for b in mt_bench gsm8k humaneval; do
     run $b 0 0 results/$b/${TAG}_t0.jsonl
