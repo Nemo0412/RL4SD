@@ -203,7 +203,7 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
         T, H = x.shape
         I = self._w_d.shape[-1]
         act = self.experts[0].act_fn
-        if T * self.top_k <= self.num_experts:  # gather the selected experts
+        if T * self.top_k <= self.num_experts // 4:  # gather the selected experts (copying more is slower than dense)
             flat = sel.reshape(-1)
             gu = torch.bmm(self._w_gu[flat], x.repeat_interleave(self.top_k, 0)[:, :, None]).squeeze(-1)
             h = act(gu[:, :I]) * gu[:, I:]

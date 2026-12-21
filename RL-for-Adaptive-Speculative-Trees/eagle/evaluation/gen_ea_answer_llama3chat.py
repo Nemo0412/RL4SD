@@ -172,6 +172,10 @@ def get_model_answers(
             {"role": "system",
              "content": "You are a helpful, respectful and honest assistant. Always answer as helpfully as possible, while being safe.  Your answers should not include any harmful, unethical, racist, sexist, toxic, dangerous, or illegal content. Please ensure that your responses are socially unbiased and positive in nature.\n\nIf a question does not make any sense, or is not factually coherent, explain why instead of answering something not correct. If you don't know the answer to a question, please don't share false information."},
         ]
+
+        if args.no_system:  # e.g. DeepSeek-R1 distills: a system prompt collapses EAGLE-3 acceptance (AL 5.8 -> 1.8)
+
+            messages = []
         turns = []
         idxs = []
         new_tokens = []
@@ -254,6 +258,8 @@ def get_model_answers(
                 {"role": "system",
                  "content": "You are a helpful, respectful and honest assistant. Always answer as helpfully as possible, while being safe.  Your answers should not include any harmful, unethical, racist, sexist, toxic, dangerous, or illegal content. Please ensure that your responses are socially unbiased and positive in nature.\n\nIf a question does not make any sense, or is not factually coherent, explain why instead of answering something not correct. If you don't know the answer to a question, please don't share false information."},
             ]
+            if args.no_system:  # e.g. DeepSeek-R1 distills: a system prompt collapses EAGLE-3 acceptance (AL 5.8 -> 1.8)
+                messages = []
             turns = []
             idxs = []
             new_tokens = []
@@ -484,6 +490,7 @@ if __name__ == "__main__":
         action="store_true",
         help="Exclude prompts that appear in the mixed training set (eagle/data/mixed/question.jsonl).",
     )
+    parser.add_argument("--no-system", action="store_true", help="no system prompt (DeepSeek-R1 distills)")
     args = parser.parse_args()
 
     args.skip_mixed_ids = set()

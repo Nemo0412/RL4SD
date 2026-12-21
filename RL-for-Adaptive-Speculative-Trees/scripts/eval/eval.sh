@@ -11,6 +11,7 @@
 #   seeds     T=1 seeds, default "0 1 2 3 4" (use "" for T=0 only)
 #   gpu       CUDA device, default 0
 #
+# EVAL_ARGS is passed to the generator (e.g. "--no-system" for DeepSeek-R1 distills).
 # Policies trained with non-default action sets: set WIDTH_MAP / SIZE_MAP, e.g.
 #   WIDTH_MAP="0 10 20 30 40 50" SIZE_MAP="25 50 75 100 125 150 175 200" bash scripts/eval/eval.sh ...
 #
@@ -32,7 +33,7 @@ run() {  # bench temperature seed answer_file
     mkdir -p "$(dirname "$4")"
     CUDA_VISIBLE_DEVICES=$GPU ${PY:-python} -m eagle.evaluation.gen_ea_answer_$FAMILY --bench-name $1 \
         --temperature $2 --seed $3 --num-choices 1 --base-model-path $BASE --ea-model-path $DRAFT $TREE \
-        $(qbegin $4.tmp $1) --answer-file $4.tmp && mv $4.tmp $4
+        $EVAL_ARGS $(qbegin $4.tmp $1) --answer-file $4.tmp && mv $4.tmp $4
 }
 for b in mt_bench gsm8k humaneval; do
     run $b 0 0 results/$b/${TAG}_t0.jsonl

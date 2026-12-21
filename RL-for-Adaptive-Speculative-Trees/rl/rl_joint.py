@@ -114,6 +114,7 @@ parser.add_argument("--val_at_start", action="store_true",
 parser.add_argument("--no_decision_cost", action="store_true",
                     help="Do not charge the agents' decision cost (inference's CUDA-graphed obs + actor work) in the reward time.")
 parser.add_argument("--no_reasoning", action="store_true", help="gpt-oss (harmony): prefill an empty analysis message so the model answers directly in the final channel.")
+parser.add_argument("--no_system", action="store_true", help="No system prompt in training prompts (DeepSeek-R1 distills).")
 parser.add_argument("--use_reference", action="store_true",
                     help="Build input_ids from prompt+reference instead of prompt-only.")
 parser.add_argument("--no_pipeline", action="store_true",
@@ -1373,6 +1374,8 @@ if __name__ == '__main__':
                     "content": "You are a helpful, respectful and honest assistant. Always answer as helpfully as possible, while being safe.  Your answers should not include any harmful, unethical, racist, sexist, toxic, dangerous, or illegal content. Please ensure that your responses are socially unbiased and positive in nature.\n\nIf a question does not make any sense, or is not factually coherent, explain why instead of answering something not correct. If you don't know the answer to a question, please don't share false information."},
                     {"role": "user", "content": data["turns"][0]}
                 ]
+                if args.no_system:  # as gen_ea_answer_llama3chat.py --no-system (DeepSeek-R1 distills)
+                    messages = messages[1:]
                 if args.use_reference:
                     messages.append({"role": "assistant", "content": data["reference"][0]})
                     prompt_start = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
