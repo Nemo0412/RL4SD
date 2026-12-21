@@ -178,6 +178,42 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
         self.experts = nn.ModuleList(
             [Qwen3MoeMLP(config, intermediate_size=config.moe_intermediate_size) for _ in range(self.num_experts)]
         )
+        self._w_gu = self._w_d = None
+
+    # The per-expert loop below syncs the GPU once per hit expert (torch.where), i.e. thousands of syncs per forward,
+    # which made decoding ~10 tok/s. Up to DENSE_MAX_TOKENS tokens (decoding and tree verification) the experts run
+    # as batched matmuls without syncs: with few tokens only the selected experts' weights are gathered, otherwise all
+    # experts run on all tokens and are combined with the (mostly zero) routing weights. Longer inputs (prefill) keep
+    # the loop.
+    DENSE_MAX_TOKENS = 512
+
+    def _stack_experts(self):
+        # Stack the expert weights once into (E, 2I, H) gate|up and (E, H, I) down tensors, and make the per-expert
+        # Linear weights views into them so that memory is not duplicated.
+        I = self.experts[0].intermediate_size
+        w_gu = torch.stack([torch.cat([e.gate_proj.weight, e.up_proj.weight], 0) for e in self.experts]).contiguous()
+        w_d = torch.stack([e.down_proj.weight for e in self.experts]).contiguous()
+        for i, e in enumerate(self.experts):
+            e.gate_proj.weight.data = w_gu[i, :I]; e.up_proj.weight.data = w_gu[i, I:]; e.down_proj.weight.data = w_d[i]
+        self._w_gu, self._w_d = w_gu, w_d
+
+    def _experts_batched(self, x, sel, rw):
+        if self._w_gu is None:
+            self._stack_experts()
+        T, H = x.shape
+        I = self._w_d.shape[-1]
+        act = self.experts[0].act_fn
+        if T * self.top_k <= self.num_experts:  # gather the selected experts
+            flat = sel.reshape(-1)
+            gu = torch.bmm(self._w_gu[flat], x.repeat_interleave(self.top_k, 0)[:, :, None]).squeeze(-1)
+            h = act(gu[:, :I]) * gu[:, I:]
+            y = torch.bmm(self._w_d[flat], h[:, :, None]).squeeze(-1)
+            return (y.view(T, self.top_k, H) * rw[:, :, None]).sum(1)
+        gu = torch.matmul(x[None], self._w_gu.transpose(1, 2))  # (E, T, 2I)
+        h = act(gu[..., :I]) * gu[..., I:]
+        y = torch.bmm(h, self._w_d.transpose(1, 2))  # (E, T, H)
+        dense_rw = torch.zeros(T, self.num_experts, dtype=rw.dtype, device=rw.device).scatter_(1, sel, rw)
+        return torch.einsum("te,eth->th", dense_rw, y)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         batch_size, sequence_length, hidden_dim = hidden_states.shape
@@ -189,6 +225,11 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
         if self.norm_topk_prob:
             routing_weights /= routing_weights.sum(dim=-1, keepdim=True)
         routing_weights = routing_weights.to(hidden_states.dtype)
+
+        n_tok = hidden_states.shape[0]
+        if n_tok <= self.DENSE_MAX_TOKENS:
+            out = self._experts_batched(hidden_states, selected_experts, routing_weights)
+            return out.reshape(batch_size, sequence_length, hidden_dim), router_logits
 
         final_hidden_states = torch.zeros(
             (batch_size * sequence_length, hidden_dim), dtype=hidden_states.dtype, device=hidden_states.device
