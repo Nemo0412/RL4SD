@@ -22,6 +22,7 @@ import torch
 import torch.nn as nn
 import random # Import random for sampling
 import time # Make sure time is imported
+from collections import deque
 try:
     from ..model.ea_model import EaModel
     from ..model.kv_cache import initialize_past_key_values
@@ -90,6 +91,12 @@ parser.add_argument("--warmup_timesteps", type=int, default=10, help="Number of 
 parser.add_argument("--eval_freq", type=int, default=10000, help="Frequency (in timesteps) to run evaluation.")
 parser.add_argument("--save_path", type=str, default="./")
 parser.add_argument("--ent_coef", type=float, default=0)
+parser.add_argument("--ent_coef_end", type=float, default=None,
+                    help="If set, linearly anneal ent_coef from --ent_coef to --ent_coef_end over training.")
+parser.add_argument("--reward_mode", type=str, default="ratio", choices=["ratio", "smdp"],
+                    help="ratio: (AL+1)/(T*100); smdp: Dinkelbach average-reward (AL+1) - v_bar*T targeting global tok/s.")
+parser.add_argument("--rich_width_obs", action="store_true",
+                    help="Append 6 probability/DDD summary features to width_obs (103 -> 109 dims; auto-detected at eval).")
 parser.add_argument("--vf_coef", type=float, default=0.5, help="Value function loss coefficient in the PPO objective.")
 parser.add_argument("--freeze_actor_steps", type=int, default=0,
                     help="Freeze the actor networks for this many timesteps so the value network can warm up.")
@@ -128,7 +135,7 @@ SIZE_MAP = tuple(args.size_map)                   # size actions:  index → tot
 assert max(SIZE_MAP) <= 200, "size actions must be <= 200 (SIZE_TOP_SCORES)"
 
 # Observation / action space dimensions
-WIDTH_OBS_DIM = 103   # 50 cumul log-probs + 50 local log-probs + 3 scalars (same layout as rl_width)
+WIDTH_OBS_DIM = 109 if args.rich_width_obs else 103   # 50 cumul + 50 local + 3 scalars (+ 6 prob/DDD summaries if rich)
 SIZE_TOP_SCORES = 200                  # = max(SIZE_MAP): the scores the size choice selects from
 # top-200 tree scores (sorted, zero-padded) + tree depth + sequence length
 # + expected accepted draft tokens for each budget in SIZE_MAP
@@ -383,6 +390,9 @@ class MAPPO(MaskablePPO):
             self.logger.record(f"mappo_{name}/value_mean", float(buf.values[m].mean()))
 
     def train(self) -> None:
+        if args.ent_coef_end is not None:
+            self.ent_coef = args.ent_coef_end + (args.ent_coef - args.ent_coef_end) * self._current_progress_remaining
+            self.logger.record("train/ent_coef", float(self.ent_coef))
         super().train()
         self._log_update_stats()
 
@@ -473,15 +483,27 @@ class _GraphedActor(torch.nn.Module):
     # Fused width obs, identical to eagle/model/ea_model.py load_rl_joint_model's actor (what
     # evaluation uses): the obs is built from the layer's raw scores inside the CUDA graph.
     def _capture_scores(self, n):
-        N, dev = (self.obs_dim - 3) // 2, self._static_scalars.device
+        rich = (self.obs_dim == 109)
+        N, dev = (50 if rich else (self.obs_dim - 3) // 2), self._static_scalars.device
         scores = torch.zeros(n, dtype=torch.float32, device=dev)
         local  = torch.zeros(n, dtype=torch.float32, device=dev)
         def build():
             m = min(N, n)
             obs = torch.zeros(1, self.obs_dim, dtype=torch.float32, device=dev)
-            obs[0, :m]      = torch.topk(scores, m).values
-            obs[0, N:N + m] = torch.topk(local, m).values
-            obs[0, 2 * N:]  = self._static_scalars
+            top_s = torch.topk(scores, m).values
+            top_l = torch.topk(local, m).values
+            obs[0, :m]              = top_s
+            obs[0, N:N + m]         = top_l
+            obs[0, 2 * N:2 * N + 3] = self._static_scalars
+            if rich:
+                k10 = min(10, m)
+                p_s = top_s.exp()
+                obs[0, 2 * N + 3] = p_s[0]
+                obs[0, 2 * N + 4] = p_s[:k10].sum()
+                obs[0, 2 * N + 5] = p_s.sum()
+                obs[0, 2 * N + 6] = torch.logsumexp(top_s[:k10], 0)
+                obs[0, 2 * N + 7] = top_s[0] - top_s[k10 - 1]
+                obs[0, 2 * N + 8] = top_l[:k10].exp().mean()
             return self._run(obs)
         for _ in range(3):
             build()
@@ -806,6 +828,8 @@ class SpeculativeDecodingEnv(gym.Env):
         self.current_tree_mask_for_topk_loop = None
         # Width chosen at the previous width step, applied at this one (one layer ahead).
         self.pending_k = None
+        # Rolling window of (accepted_tokens, cycle_time) for Dinkelbach/SMDP reward (--reward_mode smdp)
+        self._smdp_buf = deque(maxlen=500)
 
     # -----------------------------------------------------------------------
     # Observation helpers
@@ -813,28 +837,35 @@ class SpeculativeDecodingEnv(gym.Env):
 
     @torch.no_grad()
     def _get_obs_width(self) -> np.ndarray:
-        """103-dim width observation (same as rl_width._get_obs)."""
+        """103-dim width observation (+ 6 prob/DDD summaries when --rich_width_obs; matches _capture_scores)."""
         N = 50
-        dev = self.device
-
-        def _pad_sorted(t):
-            s = torch.sort(t.float(), descending=True).values
-            if s.shape[0] >= N:
-                return s[:N]
-            return torch.cat([s, s.new_zeros(N - s.shape[0])])
-
-        sorted_cumul   = _pad_sorted(self.current_layer_scores)
-        sorted_local   = _pad_sorted(self.current_layer_local_scores)
-
-        return torch.cat([
+        n = self.current_layer_scores.numel()
+        m = min(N, n)
+        top_s = torch.topk(self.current_layer_scores.float(), m).values
+        top_l = torch.topk(self.current_layer_local_scores.float(), m).values
+        sorted_cumul = top_s if m == N else torch.cat([top_s, top_s.new_zeros(N - m)])
+        sorted_local = top_l if m == N else torch.cat([top_l, top_l.new_zeros(N - m)])
+        parts = [
             sorted_cumul,
             sorted_local,
             sorted_cumul.new_tensor([
                 float(self.cnet_step),
                 float(self.len_posi_for_topk_loop),
                 float(self.total_candidates),
-            ])
-        ]).cpu().numpy()
+            ]),
+        ]
+        if args.rich_width_obs:
+            k10 = min(10, m)
+            p_s = top_s.exp()
+            parts.append(torch.stack([
+                p_s[0],
+                p_s[:k10].sum(),
+                p_s.sum(),
+                torch.logsumexp(top_s[:k10], 0),
+                top_s[0] - top_s[k10 - 1],
+                top_l[:k10].exp().mean(),
+            ]))
+        return torch.cat(parts).cpu().numpy()
 
     @torch.no_grad()
     def _get_obs_size(self) -> np.ndarray:
@@ -1304,7 +1335,19 @@ class SpeculativeDecodingEnv(gym.Env):
             _ev1 = torch.cuda.Event(enable_timing=True); _ev1.record(); _ev1.synchronize()
             self.time += _ev0.elapsed_time(_ev1) / 1000.0
 
-            reward           = (self.accept_length + 1) / (self.time * 100)
+            acc = float(self.accept_length + 1)
+            if args.reward_mode == "smdp":
+                # Dinkelbach / average-reward SMDP: (AL+1) - v_bar * T, where v_bar is the
+                # rolling global throughput E[AL+1]/E[T] over recent cycles. Optimal policy
+                # maximizes global tokens/s rather than unweighted mean of per-cycle rates.
+                if self._smdp_buf:
+                    v_bar = sum(a for a, _ in self._smdp_buf) / max(sum(t for _, t in self._smdp_buf), 1e-9)
+                    reward = acc - v_bar * self.time
+                else:
+                    reward = 0.0
+                self._smdp_buf.append((acc, self.time))
+            else:
+                reward = acc / (self.time * 100)
             self.base_reward = reward
             self.current_episode_rewards.append(reward)
             terminated = True

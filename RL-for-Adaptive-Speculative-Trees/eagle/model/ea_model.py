@@ -424,17 +424,29 @@ def load_rl_joint_model(model_path="", width_map=None, size_map=None):
             return self.action_map[int(self._host_out[0])]
 
         def _capture_scores(self, n):
-            # Graph for a layer of n nodes: top-N cumulative/local scores + scalars -> obs (same
-            # layout as topK_genrate's _fill_width_obs) -> normalise -> MLP -> argmax
-            N, dev = (self.obs_dim - 3) // 2, self._static_scalars.device
+            # Graph for a layer of n nodes: top-N cumulative/local scores + scalars (+ 6 prob/DDD
+            # summaries when obs_dim == 109) -> normalise -> MLP -> argmax
+            rich = (self.obs_dim == 109)
+            N, dev = (50 if rich else (self.obs_dim - 3) // 2), self._static_scalars.device
             scores = torch.zeros(n, dtype=torch.float32, device=dev)
             local  = torch.zeros(n, dtype=torch.float32, device=dev)
             def build():
                 m = min(N, n)
                 obs = torch.zeros(1, self.obs_dim, dtype=torch.float32, device=dev)
-                obs[0, :m]      = torch.topk(scores, m).values
-                obs[0, N:N + m] = torch.topk(local, m).values
-                obs[0, 2 * N:]  = self._static_scalars
+                top_s = torch.topk(scores, m).values
+                top_l = torch.topk(local, m).values
+                obs[0, :m]              = top_s
+                obs[0, N:N + m]         = top_l
+                obs[0, 2 * N:2 * N + 3] = self._static_scalars
+                if rich:
+                    k10 = min(10, m)
+                    p_s = top_s.exp()
+                    obs[0, 2 * N + 3] = p_s[0]
+                    obs[0, 2 * N + 4] = p_s[:k10].sum()
+                    obs[0, 2 * N + 5] = p_s.sum()
+                    obs[0, 2 * N + 6] = torch.logsumexp(top_s[:k10], 0)
+                    obs[0, 2 * N + 7] = top_s[0] - top_s[k10 - 1]
+                    obs[0, 2 * N + 8] = top_l[:k10].exp().mean()
                 return self._run(obs)
             for _ in range(3):
                 build()
