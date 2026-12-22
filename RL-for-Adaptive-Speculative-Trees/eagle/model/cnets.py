@@ -751,7 +751,7 @@ class Model(nn.Module):
 
             if width_one_ahead:
                 if width_pending:
-                    k = dyn_width_ffn.result()
+                    k = min(dyn_width_ffn.result(), n_curr)  # widths < top_k can leave fewer nodes than the next width
                     width_pending = False
                     if k == 0: break
 
@@ -774,7 +774,7 @@ class Model(nn.Module):
 
             elif dyn_width_ffn is not None:
                 _fill_width_obs()
-                k = dyn_width_ffn(obs_gpu)
+                k = min(dyn_width_ffn(obs_gpu), n_curr)
                 if k == 0: break
 
             # Select top-k parents from current layer by cumulative score

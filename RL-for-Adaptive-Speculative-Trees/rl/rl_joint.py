@@ -1080,6 +1080,7 @@ class SpeculativeDecodingEnv(gym.Env):
                         self.decision_pending = True
 
                 n_curr = self.current_layer_scores.shape[0]
+                k = min(k, n_curr)  # as topK_genrate: widths < top_k can leave fewer nodes than the next width
                 sel_idx        = torch.topk(self.current_layer_scores, k, dim=-1).indices  # [k]
                 parent_in_prev = sel_idx // self.current_layer_fan_out                      # [k]
                 next_ea_hidden = self.current_ea_out_hidden[:, parent_in_prev]              # [1, k, H]
