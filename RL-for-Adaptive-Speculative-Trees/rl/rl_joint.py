@@ -100,6 +100,12 @@ parser.add_argument("--rich_width_obs", action="store_true",
 parser.add_argument("--vf_coef", type=float, default=0.5, help="Value function loss coefficient in the PPO objective.")
 parser.add_argument("--freeze_actor_steps", type=int, default=0,
                     help="Freeze the actor networks for this many timesteps so the value network can warm up.")
+parser.add_argument("--warmstart_ddd_steps", type=int, default=0,
+                    help="Collect this many env steps under DDD before PPO and BC-pretrain width/size/critic on them.")
+parser.add_argument("--freeze_width_steps", type=int, default=0,
+                    help="LtD-style stage-1: freeze the width actor for this many timesteps while size+critic train on top of DDD, then unfreeze.")
+parser.add_argument("--freeze_size_after_width_steps", type=int, default=0,
+                    help="LtD-style stage-2: after width unfreezes, freeze the size actor for this many timesteps so width trains against stationary size before joint MAPPO.")
 parser.add_argument("--clip_range", type=float, default=0.2, help="PPO clipping parameter for the policy ratio.")
 parser.add_argument("--clip_range_vf", type=float, default=None, help="PPO clipping parameter for the value function.")
 parser.add_argument("--dataset_train", type=str, default="humaneval")
@@ -743,22 +749,43 @@ class CustomTensorboardCallback(BaseCallback):
                 print(f"Checkpoint saved to {ckpt_path}")
 
     def _on_rollout_end(self) -> None:
-        if args.freeze_actor_steps <= 0:
-            return
-        freeze = self.num_timesteps < args.freeze_actor_steps
-        actor_params = (
-            list(self.model.policy.width_net.parameters()) +
-            list(self.model.policy.width_action_head.parameters()) +
-            list(self.model.policy.size_net.parameters()) +
-            list(self.model.policy.size_action_head.parameters())
-        )
-        for p in actor_params:
-            p.requires_grad_(not freeze)
-        if self.verbose > 0:
-            if freeze:
-                print(f"[{self.num_timesteps}] Actors frozen — value network warming up.")
-            else:
-                print(f"[{self.num_timesteps}] Actors unfrozen — joint training begins.")
+        if args.freeze_actor_steps > 0:
+            freeze = self.num_timesteps < args.freeze_actor_steps
+            actor_params = (
+                list(self.model.policy.width_net.parameters()) +
+                list(self.model.policy.width_action_head.parameters()) +
+                list(self.model.policy.size_net.parameters()) +
+                list(self.model.policy.size_action_head.parameters())
+            )
+            for p in actor_params:
+                p.requires_grad_(not freeze)
+            if self.verbose > 0:
+                if freeze:
+                    print(f"[{self.num_timesteps}] Actors frozen — value network warming up.")
+                else:
+                    print(f"[{self.num_timesteps}] Actors unfrozen — joint training begins.")
+        elif args.freeze_width_steps > 0 or args.freeze_size_after_width_steps > 0:
+            w_params = (
+                list(self.model.policy.width_net.parameters()) +
+                list(self.model.policy.width_action_head.parameters())
+            )
+            s_params = (
+                list(self.model.policy.size_net.parameters()) +
+                list(self.model.policy.size_action_head.parameters())
+            )
+            t = self.num_timesteps
+            w_freeze = t < args.freeze_width_steps
+            s_freeze = (not w_freeze) and (t < args.freeze_width_steps + args.freeze_size_after_width_steps)
+            for p in w_params:
+                p.requires_grad_(not w_freeze)
+            for p in s_params:
+                p.requires_grad_(not s_freeze)
+            if self.verbose > 0:
+                stage = ("stage-1 size RL (width frozen)" if w_freeze else
+                         "stage-2 width RL (size frozen)" if s_freeze else
+                         "stage-3 joint MAPPO")
+                if w_freeze or s_freeze or t < args.freeze_width_steps + args.freeze_size_after_width_steps + args.n_steps:
+                    print(f"[{t}] {stage}.")
 
     def _on_step(self) -> bool:
         if (self.num_timesteps - self.last_saved_timestep) >= self.save_freq:
@@ -1374,6 +1401,102 @@ class SpeculativeDecodingEnv(gym.Env):
     def close(self):
         pass
 
+def _warmstart_from_ddd(env, vec_norm, model_rl, n_steps: int, device: str) -> None:
+    """Collect n_steps under DDD's stopping/width rule (k=10, stop from depth>=4 when
+    logsumexp(top-10) < -0.3), fit VecNormalize stats on them, and BC-pretrain the width actor,
+    size actor (anchored softly near 60) and critic before PPO starts."""
+    import torch.nn.functional as F
+    k10_idx = min(range(len(H_MAP)), key=lambda i: (H_MAP[i] < 10, abs(H_MAP[i] - 10)))
+    s60_idx = min(range(len(SIZE_MAP)), key=lambda i: abs(SIZE_MAP[i] - 60))
+    min_stop_step = 4 if args.no_pipeline else 3  # both give min depth = 4 (same as DDD's first check at step 5)
+
+    raw_obs, modes, acts, rets, cur_idx = [], [], [], [], []
+    obs = vec_norm.reset()
+    t0 = time.time()
+    for step in range(n_steps):
+        mode = env.mode
+        if mode == 0:
+            if env.cnet_step + 1 >= env.model.ea_layer.depth:
+                act = 0
+            elif env.cnet_step >= min_stop_step:
+                sc = env.current_layer_scores.reshape(-1).float()
+                beam = torch.topk(sc, min(10, sc.numel())).values
+                act = 0 if torch.logsumexp(beam, 0).item() < -0.3 else k10_idx
+            else:
+                act = k10_idx
+        else:
+            act = s60_idx if (step % 2 == 0) else random.randrange(len(SIZE_MAP))
+
+        raw_obs.append(vec_norm.get_original_obs()[0].copy())
+        modes.append(mode)
+        acts.append(act)
+        cur_idx.append(len(rets))
+        rets.append(0.0)
+
+        obs, reward, dones, _ = vec_norm.step(np.array([act], dtype=np.int64))
+        if dones[0]:
+            r = float(reward[0])
+            for idx in cur_idx:
+                rets[idx] = r
+            cur_idx.clear()
+
+    # Drop any incomplete trailing cycle and normalise all obs with the final obs_rms
+    valid = len(rets) - len(cur_idx)
+    X_raw = np.asarray(raw_obs[:valid], dtype=np.float32)
+    X = np.clip((X_raw - vec_norm.obs_rms.mean) / np.sqrt(vec_norm.obs_rms.var + 1e-8), -10.0, 10.0).astype(np.float32)
+    M = np.asarray(modes[:valid], dtype=np.int64)
+    A = np.asarray(acts[:valid], dtype=np.int64)
+    R = np.asarray(rets[:valid], dtype=np.float32)
+
+    if model_rl.value_norm and len(R) > 1:
+        model_rl.ret_rms.update(R)
+        rmean = float(model_rl.ret_rms.mean)
+        rstd  = float(np.sqrt(model_rl.ret_rms.var + 1e-8))
+        R_norm = ((R - rmean) / rstd).astype(np.float32)
+        model_rl.policy.ret_mean.fill_(rmean)
+        model_rl.policy.ret_std.fill_(rstd)
+    else:
+        R_norm = R
+
+    pol = model_rl.policy
+    pol.train()
+    opt = torch.optim.Adam(pol.parameters(), lr=1e-3)
+    Xt = torch.as_tensor(X, device=device)
+    Mt = torch.as_tensor(M, device=device)
+    At = torch.as_tensor(A, device=device)
+    Rt = torch.as_tensor(R_norm, device=device)
+    w_mask = (Mt == 0)
+    s_mask = (Mt == 1)
+
+    bs = 256
+    for _ in range(60):
+        perm = torch.randperm(valid, device=device)
+        for i in range(0, valid, bs):
+            idx = perm[i:i + bs]
+            xb, mb, ab, rb = Xt[idx], Mt[idx], At[idx], Rt[idx]
+            loss = F.mse_loss(pol._compute_values(xb).squeeze(-1), rb)
+            wm = (mb == 0)
+            if wm.any():
+                w_logits = pol.width_action_head(pol.width_net(xb[wm, 1:1 + WIDTH_OBS_DIM]))
+                loss = loss + F.cross_entropy(w_logits, ab[wm], label_smoothing=0.08)
+            sm = (mb == 1)
+            if sm.any():
+                s_logits = pol.size_action_head(pol.size_net(xb[sm, 1 + WIDTH_OBS_DIM:]))
+                s_tgt = torch.full((int(sm.sum()),), s60_idx, dtype=torch.long, device=device)
+                loss = loss + 0.5 * F.cross_entropy(s_logits, s_tgt, label_smoothing=0.25)
+            opt.zero_grad(); loss.backward(); opt.step()
+
+    with torch.no_grad():
+        w_pred = pol.width_action_head(pol.width_net(Xt[w_mask, 1:1 + WIDTH_OBS_DIM])).argmax(-1)
+        w_acc = (w_pred == At[w_mask]).float().mean().item() * 100.0 if w_mask.any() else 0.0
+        v_pred = pol._compute_values(Xt).squeeze(-1)
+        ev = 1.0 - ((Rt - v_pred).var() / (Rt.var() + 1e-8)).item()
+    # Reset PPO optimizer state so BC Adam moments don't carry into PPO
+    pol.optimizer = pol.optimizer_class(pol.parameters(), lr=model_rl.lr_schedule(1), **pol.optimizer_kwargs)
+    print(f"[DDD warmstart] {valid} steps ({int(s_mask.sum())} cycles) in {time.time() - t0:.1f}s | "
+          f"width BC acc={w_acc:.1f}% | critic EV={ev:.2f} | size anchor={SIZE_MAP[s60_idx]}")
+
+
 if __name__ == '__main__':
     print(args)
 
@@ -1511,6 +1634,9 @@ if __name__ == '__main__':
             _wt.capture_scores(device, [k * k for k in H_MAP if k] + [k for k in H_MAP if k])  # as evaluation
             _st = _SizePolicyWrapper(model_rl.policy, vec_norm.obs_rms).to(device); _st.capture(device)
         env.decision_timers = {"width": _wt, "size": _st}
+
+    if args.warmstart_ddd_steps > 0 and not args.rl_checkpoint_path:
+        _warmstart_from_ddd(env, vec_norm, model_rl, args.warmstart_ddd_steps, device)
 
     custom_tensorboard_callback = CustomTensorboardCallback(
         save_freq=args.eval_freq, model=model, val_ids_list=val_ids_list, vec_norm=vec_norm, verbose=1
