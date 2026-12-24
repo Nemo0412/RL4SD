@@ -10,6 +10,7 @@
 #   bash scripts/hpc/sweep4.sh            (MODELS / VARIANTS / RETRIES / STEPS / ACCOUNT / TIME override defaults)
 cd "$(dirname "$0")/../.."
 ACCOUNT=${ACCOUNT:-torch_pr_111_tandon_advanced}; PARTITION=${PARTITION:-h100_tandon}; TIME=${TIME:-04:30:00}
+GRES=${GRES:-gpu:1}; CPUS=${CPUS:-4}; MEM=${MEM:-64G}; TRAIN_ONLY=${TRAIN_ONLY:-}
 RETRIES=${RETRIES:-3}; STEPS=${STEPS:-400000}
 MODELS=${MODELS:-"q8b q32b"}
 VARIANTS=${VARIANTS:-"conv smdp smdp_rich smdp_rich_tile"}
@@ -39,9 +40,9 @@ for m in $MODELS; do
     esac
     name=s4_${m}_$v; dep=""
     for i in $(seq 1 $RETRIES); do
-      id=$(sbatch --parsable --account=$ACCOUNT --partition=$PARTITION --gres=gpu:h100:1 --cpus-per-task=8 --mem=96G \
+      id=$(sbatch --parsable --account=$ACCOUNT --partition=$PARTITION --gres=$GRES --cpus-per-task=$CPUS --mem=$MEM \
         --time=$TIME -J ${name}_r$i -o logs/${name}_r${i}_%j.out $dep \
-        --wrap "${MPY[$m]} source scripts/hpc/env.sh; RESUME=1 EVAL_EAGER=1 TOTAL_TIMESTEPS=$STEPS EVAL_ARGS='$eval_args' bash scripts/hpc/train_select_eval.sh $name ${FAM[$m]} ${BASE[$m]} ${DRAFT[$m]} $extra")
+        --wrap "${MPY[$m]} source scripts/hpc/env.sh; RESUME=1 TRAIN_ONLY=$TRAIN_ONLY EVAL_EAGER=1 TOTAL_TIMESTEPS=$STEPS EVAL_ARGS='$eval_args' bash scripts/hpc/train_select_eval.sh $name ${FAM[$m]} ${BASE[$m]} ${DRAFT[$m]} $extra")
       dep="--dependency=afterany:$id"; echo "${name}_r$i $id"
     done
   done
