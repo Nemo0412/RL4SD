@@ -458,7 +458,7 @@ class _GraphedActor(torch.nn.Module):
         self._stream = torch.cuda.Stream(device=dev, priority=-1)
         self._ready  = torch.cuda.Event()
         self._done   = torch.cuda.Event()
-        self.use_side_stream = True
+        self.use_side_stream = False  # single-stream fused graph is ~0.7% faster than cross-stream event sync on H100
         self._static_obs = torch.zeros(1, self.obs_dim, dtype=torch.float32, device=dev)
         with torch.cuda.stream(self._stream):
             for _ in range(3):
