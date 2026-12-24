@@ -73,19 +73,21 @@ def print_pipeline_table():
     if not files:
         print("  (no pipeline ablation json files yet)")
         return
-    print(f"{'model':11} {'E3':>7} {'E(Eag)':>7} {'S(Grph)':>7} {'U(Unf)':>7} {'P(Full)':>7} {'R(Orcl)':>7} | {'Policy':>7} {'Graph':>7} {'Pipe':>7} {'SysTot':>7} {'RemOH':>6}")
-    print("-" * 108)
+    print(f"{'model':11} {'E3':>7} {'E(Eag)':>7} {'S(Grph)':>7} {'P0(1st)':>7} {'P(Mst)':>7} {'R(Orcl)':>7} | {'Policy':>7} {'Graph':>7} {'1st':>6} {'Mst':>6} {'SysTot':>7} {'RemOH':>6}")
+    print("-" * 116)
     for f in files:
         m = f.name.replace("_pipeline.json", "")
         data = json.load(open(f))
         ov = data["overall"]["modes"]
         d = data["overall"]["decomposition"]
-        u = f"{ov['U']['tok_s']:7.1f}" if "U" in ov else f"{'—':>7}"
+        p0 = f"{ov['P0']['tok_s']:7.1f}" if "P0" in ov else f"{'—':>7}"
+        p0s = f"{d['single_stream_pipe_P0_vs_S_pct']:+5.2f}%" if "single_stream_pipe_P0_vs_S_pct" in d else f"{'—':>6}"
+        pm = f"{d['multi_stream_P_vs_P0_pct']:+5.2f}%" if "multi_stream_P_vs_P0_pct" in d else f"{'—':>6}"
         print(
             f"{m:11} {ov['EAGLE3']['tok_s']:7.1f} {ov['E']['tok_s']:7.1f} {ov['S']['tok_s']:7.1f} "
-            f"{u} {ov['P']['tok_s']:7.1f} {ov['R']['tok_s']:7.1f} | "
+            f"{p0} {ov['P']['tok_s']:7.1f} {ov['R']['tok_s']:7.1f} | "
             f"{d['pure_policy_vs_eagle3_pct']:+6.2f}% {d['cuda_graph_S_vs_E_pct']:+6.2f}% "
-            f"{d['pipeline_P_vs_S_pct']:+6.2f}% {d['total_system_P_vs_E_pct']:+6.2f}% "
+            f"{p0s} {pm} {d['total_system_P_vs_E_pct']:+6.2f}% "
             f"{d['remaining_overhead_P_vs_R_pct']:5.2f}%"
         )
 

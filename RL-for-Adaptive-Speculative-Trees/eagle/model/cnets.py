@@ -830,26 +830,30 @@ class Model(nn.Module):
             current_ea_fan_out = k
             cnet_step += 1
 
+        # Finalization: concatenate scores once (shared by size policy and top-k selection)
+        scores_cat = torch.cat([s.reshape(-1) for s in scores_list])
+
         # Size policy: override total_tokens (obs layout matches rl_joint _get_obs_size)
         if dyn_size_ffn is not None:
-            _scores_flat = torch.cat([s.reshape(-1) for s in scores_list])
-            # top-200 tree scores (sorted, zero-padded), tree depth, sequence length, then the
-            # expected accepted draft tokens sum(exp(score)) over the top T for each budget
-            # T in rl_joint SIZE_MAP
-            _smap = getattr(self, "size_map", (25, 50, 60, 75, 100, 125, 150, 175, 200))
+            _smap = tuple(getattr(self, "size_map", (25, 50, 60, 75, 100, 125, 150, 175, 200)))
+            _cache = getattr(self, "_smap_idx_cache", None)
+            if _cache is None or _cache[0] != (_smap, dev):
+                _smap_idx = torch.tensor([T - 1 for T in _smap], dtype=torch.long, device=dev)
+                self._smap_idx_cache = ((_smap, dev), _smap_idx)
+            else:
+                _smap_idx = _cache[1]
             _size_obs = torch.zeros(202 + len(_smap), dtype=torch.float32, device=dev)
-            _n = min(_scores_flat.shape[0], 200)
-            _top = torch.topk(_scores_flat.float(), _n).values
+            _n = min(scores_cat.shape[0], 200)
+            _top = torch.topk(scores_cat.float(), _n).values
             _size_obs[:_n] = _top
             _size_obs[200] = cnet_step
             _size_obs[201] = initial_len_posi
             _exp = torch.zeros(200, dtype=torch.float32, device=dev)
             _exp[:_n] = _top.exp()  # zero beyond _n, so budgets above _n sum all candidates
-            _size_obs[202:] = torch.cumsum(_exp, 0)[[T - 1 for T in _smap]]
+            _size_obs[202:] = torch.cumsum(_exp, 0).index_select(0, _smap_idx)
             total_tokens = int(dyn_size_ffn(_size_obs.unsqueeze(0)))
 
         # Finalization: select top-total_tokens by cumulative score, build tree
-        scores_cat = torch.cat([s.reshape(-1) for s in scores_list])
         ss_cat = torch.cat([s.reshape(-1) for s in ss_token_list])
         total_tokens = min(ss_cat.shape[0], total_tokens)
         top_scores_index = torch.sort(torch.topk(scores_cat, total_tokens, dim=-1).indices).values

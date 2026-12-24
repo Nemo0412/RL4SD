@@ -455,15 +455,19 @@ class _GraphedActor(torch.nn.Module):
         return self.head(self.net(obs.float())).argmax(dim=-1)
 
     def capture(self, dev):
+        self._stream = torch.cuda.Stream(device=dev, priority=-1)
+        self._ready  = torch.cuda.Event()
+        self._done   = torch.cuda.Event()
+        self.use_side_stream = True
         self._static_obs = torch.zeros(1, self.obs_dim, dtype=torch.float32, device=dev)
-        for _ in range(3):
-            self._run(self._static_obs)
+        with torch.cuda.stream(self._stream):
+            for _ in range(3):
+                self._run(self._static_obs)
         torch.cuda.synchronize(dev)
         self._graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(self._graph):
+        with torch.cuda.graph(self._graph, stream=self._stream):
             self._static_out = self._run(self._static_obs)
         self._host_out = torch.empty(self._static_out.shape, dtype=self._static_out.dtype).pin_memory()
-        self._done = torch.cuda.Event()
 
     def forward(self, obs) -> int:
         self._static_obs.copy_(obs)
@@ -473,14 +477,25 @@ class _GraphedActor(torch.nn.Module):
         return action
 
     def launch(self, obs) -> None:
-        """Queue the actor without syncing; read the action later with result()."""
-        self._static_obs.copy_(obs)
-        self._graph.replay()
-        self._host_out.copy_(self._static_out, non_blocking=True)
-        self._done.record()
+        """Queue the actor on a dedicated high-priority CUDA stream for true GPU overlap."""
+        if self.use_side_stream:
+            cur = torch.cuda.current_stream(obs.device)
+            self._ready.record(cur)
+            self._stream.wait_event(self._ready)
+            obs.record_stream(self._stream)
+            with torch.cuda.stream(self._stream):
+                self._static_obs.copy_(obs)
+                self._graph.replay()
+                self._host_out.copy_(self._static_out, non_blocking=True)
+                self._done.record(self._stream)
+        else:
+            self._static_obs.copy_(obs)
+            self._graph.replay()
+            self._host_out.copy_(self._static_out, non_blocking=True)
+            self._done.record()
 
     def result(self) -> int:
-        """Wait only for the work queued up to the last launch(), then return the action index."""
+        """Wait only for the policy stream event recorded at launch(), then return the action index."""
         self._done.synchronize()
         action = int(self._host_out[0])
         self.action_counts[action] += 1
@@ -511,34 +526,52 @@ class _GraphedActor(torch.nn.Module):
                 obs[0, 2 * N + 7] = top_s[0] - top_s[k10 - 1]
                 obs[0, 2 * N + 8] = top_l[:k10].exp().mean()
             return self._run(obs)
-        for _ in range(3):
-            build()
+        with torch.cuda.stream(self._stream):
+            for _ in range(3):
+                build()
         torch.cuda.synchronize(dev)
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
+        with torch.cuda.graph(graph, stream=self._stream):
             out = build()
         self._score_graphs[n] = (graph, scores, local, out)
 
     def capture_scores(self, dev, sizes):
-        self._scalars_pin    = torch.zeros(3, dtype=torch.float32).pin_memory()
-        self._scalars_np     = self._scalars_pin.numpy()
+        self._scalars_pins   = [torch.zeros(3, dtype=torch.float32).pin_memory() for _ in range(2)]
+        self._scalars_nps    = [p.numpy() for p in self._scalars_pins]
+        self._scalars_slot   = 0
         self._static_scalars = torch.zeros(3, dtype=torch.float32, device=dev)
         self._score_graphs   = {}
         for n in sizes:
             self._capture_scores(n)
 
     def launch_scores(self, scores, local, scalars):
-        """launch() that builds the obs inside the graph from the layer's raw scores."""
+        """launch() that builds the obs inside the graph from the layer's raw scores on self._stream."""
         if scores.numel() not in self._score_graphs:
             self._capture_scores(scores.numel())
         graph, s_buf, l_buf, out = self._score_graphs[scores.numel()]
-        s_buf.copy_(scores.reshape(-1))
-        l_buf.copy_(local.reshape(-1))
-        self._scalars_np[:] = scalars
-        self._static_scalars.copy_(self._scalars_pin, non_blocking=True)
-        graph.replay()
-        self._host_out.copy_(out, non_blocking=True)
-        self._done.record()
+        slot = self._scalars_slot
+        self._scalars_slot ^= 1
+        self._scalars_nps[slot][:] = scalars
+        if self.use_side_stream:
+            cur = torch.cuda.current_stream(scores.device)
+            self._ready.record(cur)
+            self._stream.wait_event(self._ready)
+            scores.record_stream(self._stream)
+            local.record_stream(self._stream)
+            with torch.cuda.stream(self._stream):
+                s_buf.copy_(scores.reshape(-1))
+                l_buf.copy_(local.reshape(-1))
+                self._static_scalars.copy_(self._scalars_pins[slot], non_blocking=True)
+                graph.replay()
+                self._host_out.copy_(out, non_blocking=True)
+                self._done.record(self._stream)
+        else:
+            s_buf.copy_(scores.reshape(-1))
+            l_buf.copy_(local.reshape(-1))
+            self._static_scalars.copy_(self._scalars_pins[slot], non_blocking=True)
+            graph.replay()
+            self._host_out.copy_(out, non_blocking=True)
+            self._done.record()
 
 
 class _PolicyWrapper(_GraphedActor):

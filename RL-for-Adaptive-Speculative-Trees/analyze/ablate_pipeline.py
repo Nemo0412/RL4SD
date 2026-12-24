@@ -160,12 +160,14 @@ def main():
             return k
 
     class FusedPipeWidth(torch.nn.Module):
-        """P: Full Ours — fused launch_scores CUDA graph + one-layer-ahead pipeline."""
-        def __init__(self, log):
+        """P0 (single-stream) or P (multi-stream real CUDA pipeline): fused launch_scores + 1-ahead overlap."""
+        def __init__(self, log, side_stream: bool):
             super().__init__()
             self.log = log
+            self.side_stream = side_stream
         def launch(self, obs): pass
         def launch_scores(self, scores, local, scalars):
+            real_w.use_side_stream = self.side_stream
             real_w.launch_scores(scores, local, scalars)
         def result(self):
             k = real_w.result()
@@ -208,19 +210,24 @@ def main():
             model.ea_layer.top_k = 10
             model.ea_layer.total_tokens = 200
             if mode == "REF":
-                model.dyn_width_ffn = FusedPipeWidth(wl)
+                model.dyn_width_ffn = FusedPipeWidth(wl, side_stream=True)
                 model.dyn_size_ffn = GraphedSize(log=sl)
             elif mode == "E":
                 model.dyn_width_ffn = EagerSyncWidth(wl)
                 model.dyn_size_ffn = EagerSize(sl)
             elif mode == "S":
+                real_w.use_side_stream = False
                 model.dyn_width_ffn = SyncFusedWidth(wl)
                 model.dyn_size_ffn = GraphedSize(log=sl)
             elif mode == "U":
+                real_w.use_side_stream = True
                 model.dyn_width_ffn = UnfusedPipeWidth(wl)
                 model.dyn_size_ffn = GraphedSize(log=sl)
+            elif mode == "P0":
+                model.dyn_width_ffn = FusedPipeWidth(wl, side_stream=False)
+                model.dyn_size_ffn = GraphedSize(log=sl)
             elif mode == "P":
-                model.dyn_width_ffn = FusedPipeWidth(wl)
+                model.dyn_width_ffn = FusedPipeWidth(wl, side_stream=True)
                 model.dyn_size_ffn = GraphedSize(log=sl)
             elif mode == "R":
                 model.dyn_width_ffn = ReplayWidth(ref_logs[0])
@@ -237,7 +244,7 @@ def main():
         dt = time.time() - t0
         return out, dt, int(new_tok), int(idx) + 1, wl, sl
 
-    MODES = ["E", "S", "P", "R"] if rich else ["E", "S", "U", "P", "R"]
+    MODES = ["E", "S", "P0", "P", "R"] if rich else ["E", "S", "U", "P0", "P", "R"]
     summary = {"args": vars(args), "benches": {}, "overall": {}}
     tot_T = {m: 0.0 for m in MODES + ["EAGLE3"]}
     tot_tok = {m: 0 for m in MODES + ["EAGLE3"]}
@@ -324,6 +331,8 @@ def main():
             "eager_ours_vs_eagle3_pct": 100.0 * (ov["E"]["tok_s"] / e3_tps - 1.0),
             "total_system_P_vs_E_pct": 100.0 * (ov["P"]["tok_s"] / ov["E"]["tok_s"] - 1.0),
             "cuda_graph_S_vs_E_pct": 100.0 * (ov["S"]["tok_s"] / ov["E"]["tok_s"] - 1.0),
+            "single_stream_pipe_P0_vs_S_pct": 100.0 * (ov["P0"]["tok_s"] / ov["S"]["tok_s"] - 1.0),
+            "multi_stream_P_vs_P0_pct": 100.0 * (ov["P"]["tok_s"] / ov["P0"]["tok_s"] - 1.0),
             "pipeline_P_vs_S_pct": 100.0 * (ov["P"]["tok_s"] / ov["S"]["tok_s"] - 1.0),
             "fused_obs_P_vs_U_pct": (100.0 * (ov["P"]["tok_s"] / ov["U"]["tok_s"] - 1.0)) if "U" in ov else None,
             "remaining_overhead_P_vs_R_pct": 100.0 * (tot_T["P"] - tot_T["R"]) / max(tot_T["P"], 1e-9),
@@ -331,6 +340,7 @@ def main():
             "us_per_cycle_E": 1e6 * (tot_T["E"] - tot_T["R"]) / max(tot_cyc["R"], 1),
             "us_per_cycle_S": 1e6 * (tot_T["S"] - tot_T["R"]) / max(tot_cyc["R"], 1),
             "us_per_cycle_U": (1e6 * (tot_T["U"] - tot_T["R"]) / max(tot_cyc["R"], 1)) if "U" in ov else None,
+            "us_per_cycle_P0": 1e6 * (tot_T["P0"] - tot_T["R"]) / max(tot_cyc["R"], 1),
             "us_per_cycle_P": 1e6 * (tot_T["P"] - tot_T["R"]) / max(tot_cyc["R"], 1),
         },
     }
@@ -345,23 +355,26 @@ def main():
         "EAGLE3": "EAGLE-3 (d=8, k=10, T=60)",
         "E":      "Ours - Eager seq (no graph, no pipe)",
         "S":      "Ours - Fused graph seq (no pipe)",
-        "U":      "Ours - Unfused graph + pipeline",
-        "P":      "Ours - Fused graph + pipeline (Full)",
+        "U":      "Ours - Unfused graph + multi-stream",
+        "P0":     "Ours - Fused graph + 1-stream pipe",
+        "P":      "Ours - Fused graph + multi-stream (Full)",
         "R":      "Ours - Zero-overhead replay (Oracle)",
     }
     for m in ["EAGLE3"] + MODES:
         tps = ov[m]["tok_s"]
         al = ov[m]["al"]
         rel = 100.0 * (tps / e3_tps - 1.0)
-        print(f"  {m:6s} | {labels[m]:38s} | {tps:7.2f} tok/s ({rel:+5.2f}% vs E3) | AL={al:.2f}")
+        print(f"  {m:6s} | {labels[m]:40s} | {tps:7.2f} tok/s ({rel:+5.2f}% vs E3) | AL={al:.2f}")
     d = summary["overall"]["decomposition"]
     print("------------------------------------------------------------")
-    print(f"  Pure policy gain (R vs E3)      : {d['pure_policy_vs_eagle3_pct']:+.2f}%")
-    print(f"  Naive eager policy (E vs E3)    : {d['eager_ours_vs_eagle3_pct']:+.2f}%  (overhead {d['eager_overhead_E_vs_R_pct']:.2f}%, {d['us_per_cycle_E']:.0f} us/cyc)")
-    print(f"  + CUDA graph + fused (S vs E)   : {d['cuda_graph_S_vs_E_pct']:+.2f}%  (overhead {100*(tot_T['S']-tot_T['R'])/max(tot_T['S'],1e-9):.2f}%, {d['us_per_cycle_S']:.0f} us/cyc)")
-    print(f"  + 1-ahead pipeline (P vs S)     : {d['pipeline_P_vs_S_pct']:+.2f}%  (overhead {d['remaining_overhead_P_vs_R_pct']:.2f}%, {d['us_per_cycle_P']:.0f} us/cyc)")
+    print(f"  Pure policy gain (R vs E3)        : {d['pure_policy_vs_eagle3_pct']:+.2f}%")
+    print(f"  Naive eager policy (E vs E3)      : {d['eager_ours_vs_eagle3_pct']:+.2f}%  (overhead {d['eager_overhead_E_vs_R_pct']:.2f}%, {d['us_per_cycle_E']:.0f} us/cyc)")
+    print(f"  + CUDA graph + fused (S vs E)     : {d['cuda_graph_S_vs_E_pct']:+.2f}%  (overhead {100*(tot_T['S']-tot_T['R'])/max(tot_T['S'],1e-9):.2f}%, {d['us_per_cycle_S']:.0f} us/cyc)")
+    print(f"  + 1-stream 1-ahead (P0 vs S)      : {d['single_stream_pipe_P0_vs_S_pct']:+.2f}%  (overhead {100*(tot_T['P0']-tot_T['R'])/max(tot_T['P0'],1e-9):.2f}%, {d['us_per_cycle_P0']:.0f} us/cyc)")
+    print(f"  + Multi-stream CUDA (P vs P0)     : {d['multi_stream_P_vs_P0_pct']:+.2f}%  (overhead {d['remaining_overhead_P_vs_R_pct']:.2f}%, {d['us_per_cycle_P']:.0f} us/cyc)")
+    print(f"  + Total pipeline (P vs S)         : {d['pipeline_P_vs_S_pct']:+.2f}%")
     if "U" in ov:
-        print(f"  + Fused obs-in-graph (P vs U)   : {d['fused_obs_P_vs_U_pct']:+.2f}%  (U overhead {100*(tot_T['U']-tot_T['R'])/max(tot_T['U'],1e-9):.2f}%, {d['us_per_cycle_U']:.0f} us/cyc)")
+        print(f"  + Fused obs-in-graph (P vs U)     : {d['fused_obs_P_vs_U_pct']:+.2f}%  (U overhead {100*(tot_T['U']-tot_T['R'])/max(tot_T['U'],1e-9):.2f}%, {d['us_per_cycle_U']:.0f} us/cyc)")
     print(f"  Total system speedup (P vs E)   : {d['total_system_P_vs_E_pct']:+.2f}%")
     print(f"Saved -> {args.out}")
 
