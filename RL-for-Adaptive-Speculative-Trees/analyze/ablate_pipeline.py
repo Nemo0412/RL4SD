@@ -196,6 +196,13 @@ def main():
             if self.log is not None:
                 self.log.append(s)
             return s
+        def run_top200(self, top_vals, n, cnet_step, initial_len_posi):
+            if self._it is not None:
+                return next(self._it)
+            s = int(real_s.run_top200(top_vals, n, cnet_step, initial_len_posi))
+            if self.log is not None:
+                self.log.append(s)
+            return s
 
     def run_mode(ids, mode, ref_logs=None):
         wl, sl = [], []

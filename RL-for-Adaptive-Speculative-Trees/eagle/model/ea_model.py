@@ -511,6 +511,44 @@ def load_rl_joint_model(model_path="", width_map=None, size_map=None):
                 self._host_out.copy_(out, non_blocking=True)
                 self._done.record()
 
+        def capture_size_obs(self, dev, size_map):
+            """Capture fused size-obs construction (masked top-200 + cumsum exp) -> norm -> MLP -> argmax."""
+            self._size_top_buf = torch.zeros(200, dtype=torch.float32, device=dev)
+            self._size_scalars_pin = torch.zeros(3, dtype=torch.float32).pin_memory()
+            self._size_scalars_np  = self._size_scalars_pin.numpy()
+            self._size_scalars     = torch.zeros(3, dtype=torch.float32, device=dev)
+            smap_idx  = torch.tensor([T - 1 for T in size_map], dtype=torch.long, device=dev)
+            arange200 = torch.arange(200, dtype=torch.float32, device=dev)
+            zero200   = torch.zeros(200, dtype=torch.float32, device=dev)
+            def build():
+                mask = arange200 < self._size_scalars[2]
+                clean_top = torch.where(mask, self._size_top_buf, zero200)
+                exp_vals  = torch.where(mask, self._size_top_buf.exp(), zero200)
+                obs = torch.cat([
+                    clean_top,
+                    self._size_scalars[:2],
+                    torch.cumsum(exp_vals, 0).index_select(0, smap_idx),
+                ]).unsqueeze(0)
+                return self._run(obs)
+            with torch.cuda.stream(self._stream):
+                for _ in range(3):
+                    build()
+            torch.cuda.synchronize(dev)
+            self._size_graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(self._size_graph, stream=self._stream):
+                self._size_out = build()
+
+        def run_top200(self, top_vals, n, cnet_step, initial_len_posi):
+            """Run fused size obs + policy graph from pre-computed top-n scores (avoids eager obs & dup topk)."""
+            if n == 200:
+                self._size_top_buf.copy_(top_vals)
+            else:
+                self._size_top_buf[:n].copy_(top_vals)
+            self._size_scalars_np[:] = (cnet_step, initial_len_posi, n)
+            self._size_scalars.copy_(self._size_scalars_pin, non_blocking=True)
+            self._size_graph.replay()
+            return self.action_map[int(self._size_out.item())]
+
     dev = torch.device("cuda")
     width_ffn = _GraphedActor(width_net, width_head, slice(1, 1 + width_dim),
                               action_map=H_MAP).to(dev).eval()
@@ -521,6 +559,7 @@ def load_rl_joint_model(model_path="", width_map=None, size_map=None):
         # layer sizes after a width-k expansion, plus the first layer's (top_k nodes)
         width_ffn.capture_scores(dev, [k * k for k in H_MAP if k] + [k for k in H_MAP if k])
         size_ffn.capture(dev)
+        size_ffn.capture_size_obs(dev, SIZE_MAP)
     print(f"Loaded joint policy from {model_path} (width obs {width_dim}, size obs {size_dim}, "
           f"{width_head.out_features} width / {size_head.out_features} size actions)")
     return width_ffn, size_ffn

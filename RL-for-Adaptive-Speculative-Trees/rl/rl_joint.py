@@ -573,6 +573,42 @@ class _GraphedActor(torch.nn.Module):
             self._host_out.copy_(out, non_blocking=True)
             self._done.record()
 
+    def capture_size_obs(self, dev, size_map):
+        self._size_top_buf = torch.zeros(200, dtype=torch.float32, device=dev)
+        self._size_scalars_pin = torch.zeros(3, dtype=torch.float32).pin_memory()
+        self._size_scalars_np  = self._size_scalars_pin.numpy()
+        self._size_scalars     = torch.zeros(3, dtype=torch.float32, device=dev)
+        smap_idx  = torch.tensor([T - 1 for T in size_map], dtype=torch.long, device=dev)
+        arange200 = torch.arange(200, dtype=torch.float32, device=dev)
+        zero200   = torch.zeros(200, dtype=torch.float32, device=dev)
+        def build():
+            mask = arange200 < self._size_scalars[2]
+            clean_top = torch.where(mask, self._size_top_buf, zero200)
+            exp_vals  = torch.where(mask, self._size_top_buf.exp(), zero200)
+            obs = torch.cat([
+                clean_top,
+                self._size_scalars[:2],
+                torch.cumsum(exp_vals, 0).index_select(0, smap_idx),
+            ]).unsqueeze(0)
+            return self._run(obs)
+        with torch.cuda.stream(self._stream):
+            for _ in range(3):
+                build()
+        torch.cuda.synchronize(dev)
+        self._size_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self._size_graph, stream=self._stream):
+            self._size_out = build()
+
+    def run_top200(self, top_vals, n, cnet_step, initial_len_posi) -> int:
+        if n == 200:
+            self._size_top_buf.copy_(top_vals)
+        else:
+            self._size_top_buf[:n].copy_(top_vals)
+        self._size_scalars_np[:] = (cnet_step, initial_len_posi, n)
+        self._size_scalars.copy_(self._size_scalars_pin, non_blocking=True)
+        self._size_graph.replay()
+        return int(self._size_out.item())
+
 
 class _PolicyWrapper(_GraphedActor):
     """Width actor for topK_genrate: 103-dim width obs [1, 103] -> H_MAP index, like rl_width."""
@@ -599,6 +635,9 @@ class _SizePolicyWrapper(_GraphedActor):
 
     def forward(self, obs) -> int:
         return SIZE_MAP[super().forward(obs)]
+
+    def run_top200(self, top_vals, n, cnet_step, initial_len_posi) -> int:
+        return SIZE_MAP[super().run_top200(top_vals, n, cnet_step, initial_len_posi)]
 
 
 def adawm_schedule(initial_lr: float, warmup_steps: int, total_timesteps: int):
@@ -659,6 +698,7 @@ class CustomTensorboardCallback(BaseCallback):
             width_wrapper.capture(device)
             width_wrapper.capture_scores(device, [k * k for k in H_MAP if k] + [k for k in H_MAP if k])  # as evaluation
             size_wrapper.capture(device)
+            size_wrapper.capture_size_obs(device, SIZE_MAP)
             ea_model.dyn_width_ffn = width_wrapper
             ea_model.dyn_size_ffn  = size_wrapper
         else:
