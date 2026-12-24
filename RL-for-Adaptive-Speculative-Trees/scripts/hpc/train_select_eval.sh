@@ -53,4 +53,15 @@ for b in ${BENCHES:-mt_bench gsm8k humaneval}; do
         --depth 10 --top-k 10 --total-token 200 --use_dyn_joint --joint_model $P \
         $EVAL_ARGS $(qbegin $f.tmp $b) --answer-file $f.tmp > $f.log 2>&1 && mv $f.tmp $f || echo "FAILED eval $b"
 done
+if [ -n "$EVAL_EAGER" ]; then
+    for b in ${BENCHES:-mt_bench gsm8k humaneval}; do
+        f=results/$b/${NAME}_eager_t0.jsonl
+        [ -s $f ] && continue
+        mkdir -p results/$b
+        $PY -m eagle.evaluation.gen_ea_answer_$FAMILY --bench-name $b --temperature 0 --seed 0 --num-choices 1 \
+            --base-model-path $BASE --ea-model-path $DRAFT \
+            --depth 10 --top-k 10 --total-token 200 --use_dyn_joint --joint_model $P --eager \
+            $EVAL_ARGS $(qbegin $f.tmp $b) --answer-file $f.tmp > $f.log 2>&1 && mv $f.tmp $f || echo "FAILED eager eval $b"
+    done
+fi
 echo "ALL_DONE $(date)"

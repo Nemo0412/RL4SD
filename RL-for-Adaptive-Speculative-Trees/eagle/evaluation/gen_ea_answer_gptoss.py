@@ -138,6 +138,9 @@ def get_model_answers(
     if args.ddd:  # DDD baseline, arXiv 2409.00142: S={5,7,9}, x=-0.3 (run with --depth 10 --top-k 10 --total-token 60)
         model.ea_layer.ddd_steps, model.ea_layer.ddd_x = {5, 7, 9}, -0.3
     model.ea_layer.no_pipeline = args.no_pipeline  # sequential width policy (trained with rl_joint --no_pipeline)
+    if args.eager:
+        from eagle.model.ea_model import enable_eager_policy
+        enable_eager_policy(model)
     if args.ablate:  # joint policy with agents switched off (default tree in their place); run with --total-token 60
         if args.ablate == "V": model.dyn_width_ffn = None  # size agent only: width top_k every layer to --depth
         if args.ablate in ("W", "D"): model.dyn_size_ffn = None  # width agent only: verify --total-token
@@ -468,6 +471,7 @@ if __name__ == "__main__":
     parser.add_argument("--log_actions", type=str, default=None, help="save the joint policy width/size decisions (in call order) to this json")
     parser.add_argument("--replay_actions", type=str, default=None, help="replay decisions saved with --log_actions instead of running the policies")
     parser.add_argument("--no_pipeline", action="store_true", help="width policy decides each layer from its own scores, without one-layer-ahead overlap")
+    parser.add_argument("--eager", action="store_true", help="run joint policy eagerly without CUDA graph or pipeline overlap (exact same trees)")
     parser.add_argument("--ablate", choices=["V", "W", "D", "VD"], default=None, help="switch joint-policy agents off: V = size only, W = width only, D = width stop-or-10 only, VD = size + width stop-or-10")
     parser.add_argument("--token_model",type=str,default="")
     parser.add_argument("--depth_model",type=str,default="")

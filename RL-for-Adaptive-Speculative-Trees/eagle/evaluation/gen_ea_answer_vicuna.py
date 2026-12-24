@@ -131,6 +131,9 @@ def get_model_answers(
     model.eval()
     if getattr(args, "ddd", False):  # DDD baseline, arXiv 2409.00142: S={5,7,9}, x=-0.3
         model.ea_layer.ddd_steps, model.ea_layer.ddd_x = {5, 7, 9}, -0.3
+    if getattr(args, "eager", False):
+        from eagle.model.ea_model import enable_eager_policy
+        enable_eager_policy(model)
     print('Check model training state:', model.training)
 
     cuda_visible_devices = os.environ.get('CUDA_VISIBLE_DEVICES')
@@ -387,6 +390,7 @@ if __name__ == "__main__":
     )
     parser.add_argument("--use_dyn_depth", action="store_true")
     parser.add_argument("--use_dyn_joint", action="store_true")
+    parser.add_argument("--eager", action="store_true", help="run joint policy eagerly without CUDA graph or pipeline overlap (exact same trees)")
     parser.add_argument("--joint_model",type=str,default="")
     parser.add_argument("--ddd", action="store_true", help="Dynamic Depth Decoding baseline (no learned policy)")
     parser.add_argument("--width_map", type=int, nargs="+", default=None, help="width actions the joint policy was trained with (default 0..100 step 10)")

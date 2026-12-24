@@ -141,6 +141,9 @@ def get_model_answers(
         if args.ablate in ("D", "VD"):  # width agent restricted to stop (0) or 10
             _r = model.dyn_width_ffn.result; model.dyn_width_ffn.result = lambda: min(_r(), 10)
     model.ea_layer.no_pipeline = args.no_pipeline  # sequential width policy (trained with rl_joint --no_pipeline)
+    if args.eager:
+        from eagle.model.ea_model import enable_eager_policy
+        enable_eager_policy(model)
     if args.log_actions or args.replay_actions:  # record the joint policy's decisions, or replay recorded ones (same trees at T=0, no policy cost)
         _rec = json.load(open(args.replay_actions)) if args.replay_actions else {"width": [], "size": []}
         _w, _s, _wi, _si = model.dyn_width_ffn, model.dyn_size_ffn, iter(_rec["width"]), iter(_rec["size"])
@@ -459,6 +462,7 @@ if __name__ == "__main__":
     )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--no_pipeline", action="store_true", help="width policy decides each layer from its own scores, without one-layer-ahead overlap")
+    parser.add_argument("--eager", action="store_true", help="run joint policy eagerly without CUDA graph or pipeline overlap (exact same trees)")
     parser.add_argument("--log_actions", type=str, default=None, help="save the joint policy width/size decisions (in call order) to this json")
     parser.add_argument("--replay_actions", type=str, default=None, help="replay decisions saved with --log_actions instead of running the policies")
     parser.add_argument("--ablate", choices=["V", "W", "D", "VD"], default=None, help="switch joint-policy agents off: V = size only, W = width only, D = width stop-or-10 only, VD = size + width stop-or-10")

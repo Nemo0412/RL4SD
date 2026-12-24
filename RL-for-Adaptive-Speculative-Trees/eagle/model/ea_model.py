@@ -525,6 +525,57 @@ def load_rl_joint_model(model_path="", width_map=None, size_map=None):
           f"{width_head.out_features} width / {size_head.out_features} size actions)")
     return width_ffn, size_ffn
 
+
+def enable_eager_policy(model) -> None:
+    """Replace CUDA-graphed/pipelined joint actors with eager synchronous wrappers that execute
+    the exact same math and produce identical trees without CUDA graph or pipeline overlap."""
+    real_w, real_s = model.dyn_width_ffn, getattr(model, "dyn_size_ffn", None)
+    if real_w is not None:
+        obs_dim = real_w.obs_dim
+        rich = (obs_dim == 109)
+        N = 50 if rich else (obs_dim - 3) // 2
+
+        class _EagerWidth(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self._k = 10
+            def launch(self, obs):
+                self._k = real_w.action_map[int(real_w._run(obs).item())]
+            def launch_scores(self, scores, local, scalars):
+                dev = scores.device
+                s = scores.reshape(-1).float()
+                l = local.reshape(-1).float()
+                m = min(N, s.numel())
+                obs = torch.zeros(1, obs_dim, dtype=torch.float32, device=dev)
+                top_s = torch.topk(s, m).values
+                top_l = torch.topk(l, m).values
+                obs[0, :m] = top_s
+                obs[0, N:N + m] = top_l
+                obs[0, 2 * N] = float(scalars[0])
+                obs[0, 2 * N + 1] = float(scalars[1])
+                obs[0, 2 * N + 2] = float(scalars[2])
+                if rich:
+                    k10 = min(10, m)
+                    p_s = top_s.exp()
+                    obs[0, 2 * N + 3] = p_s[0]
+                    obs[0, 2 * N + 4] = p_s[:k10].sum()
+                    obs[0, 2 * N + 5] = p_s.sum()
+                    obs[0, 2 * N + 6] = torch.logsumexp(top_s[:k10], 0)
+                    obs[0, 2 * N + 7] = top_s[0] - top_s[k10 - 1]
+                    obs[0, 2 * N + 8] = top_l[:k10].exp().mean()
+                self._k = real_w.action_map[int(real_w._run(obs).item())]
+            def result(self):
+                return self._k
+
+        model.dyn_width_ffn = _EagerWidth()
+
+    if real_s is not None:
+        class _EagerSize(nn.Module):
+            def forward(self, obs):
+                return real_s.action_map[int(real_s._run(obs).item())]
+
+        model.dyn_size_ffn = _EagerSize()
+
 def load_rl_depth_model(model_path=""):
     model = PPO.load(model_path,device="cpu")
     policy=model.policy

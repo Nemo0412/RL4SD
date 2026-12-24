@@ -41,7 +41,7 @@ for m in $MODELS; do
     for i in $(seq 1 $RETRIES); do
       id=$(sbatch --parsable --account=$ACCOUNT --partition=$PARTITION --gres=gpu:h100:1 --cpus-per-task=8 --mem=96G \
         --time=$TIME -J ${name}_r$i -o logs/${name}_r${i}_%j.out $dep \
-        --wrap "${MPY[$m]} source scripts/hpc/env.sh; RESUME=1 TOTAL_TIMESTEPS=$STEPS EVAL_ARGS='$eval_args' bash scripts/hpc/train_select_eval.sh $name ${FAM[$m]} ${BASE[$m]} ${DRAFT[$m]} $extra")
+        --wrap "${MPY[$m]} source scripts/hpc/env.sh; RESUME=1 EVAL_EAGER=1 TOTAL_TIMESTEPS=$STEPS EVAL_ARGS='$eval_args' bash scripts/hpc/train_select_eval.sh $name ${FAM[$m]} ${BASE[$m]} ${DRAFT[$m]} $extra")
       dep="--dependency=afterany:$id"; echo "${name}_r$i $id"
     done
   done
