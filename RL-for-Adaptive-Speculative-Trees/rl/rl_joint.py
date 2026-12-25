@@ -133,17 +133,21 @@ parser.add_argument("--use_reference", action="store_true",
 parser.add_argument("--no_pipeline", action="store_true",
                     help="Sequential width policy: each layer's width is decided from that layer's own scores and waited on (no one-layer-ahead overlap) in training, validation and evaluation.")
 parser.add_argument("--width_map", type=int, nargs="+", default=list(range(0, 101, 10)), help="Width actions (nodes to expand; 0 = stop). Old checkpoints: 0 10 20 30 40 50.")
-parser.add_argument("--size_map", type=int, nargs="+", default=[25, 50, 60, 75, 100, 125, 150, 175, 200], help="Size actions (tokens to verify, <= 200). Old 8-size checkpoints: 25 50 75 100 125 150 175 200.")
+parser.add_argument("--size_map", type=int, nargs="+", default=[25, 50, 60, 75, 100, 125, 150, 175, 200], help="Size actions (tokens to verify, <= 512). Old 8-size checkpoints: 25 50 75 100 125 150 175 200.")
+parser.add_argument("--warmstart_width", type=int, default=0, help="Target expansion width for DDD warmstart (0 -> args.beam_width).")
+parser.add_argument("--warmstart_size", type=int, default=60, help="Target verify budget for DDD warmstart.")
+parser.add_argument("--warmstart_ddd_x", type=float, default=-0.3, help="DDD logsumexp stop threshold for warmstart.")
+parser.add_argument("--no_fast_sys", action="store_true", help="Disable fast_sys (zero-copy verify + NumPy tree mask + Static-KV draft graph) during training/val.")
 args = parser.parse_args()
 
 H_MAP    = tuple(args.width_map)                  # width actions (default 0 = stop, 10..100): index → nodes to expand; must match cnets.topK_genrate
 SIZE_MAP = tuple(args.size_map)                   # size actions:  index → total tokens to verify
-assert max(SIZE_MAP) <= 200, "size actions must be <= 200 (SIZE_TOP_SCORES)"
+assert max(SIZE_MAP) <= 512, "size actions must be <= 512"
 
 # Observation / action space dimensions
 WIDTH_OBS_DIM = 109 if args.rich_width_obs else 103   # 50 cumul + 50 local + 3 scalars (+ 6 prob/DDD summaries if rich)
-SIZE_TOP_SCORES = 200                  # = max(SIZE_MAP): the scores the size choice selects from
-# top-200 tree scores (sorted, zero-padded) + tree depth + sequence length
+SIZE_TOP_SCORES = 200 if max(SIZE_MAP) <= 200 else max(SIZE_MAP)  # covers all budgets in SIZE_MAP
+# top-N tree scores (sorted, zero-padded) + tree depth + sequence length
 # + expected accepted draft tokens for each budget in SIZE_MAP
 SIZE_OBS_DIM  = SIZE_TOP_SCORES + 2 + len(SIZE_MAP)
 # Full obs seen by the centralized critic: [mode_flag | width_obs | size_obs]
@@ -574,21 +578,22 @@ class _GraphedActor(torch.nn.Module):
             self._done.record()
 
     def capture_size_obs(self, dev, size_map):
-        self._size_top_buf = torch.zeros(200, dtype=torch.float32, device=dev)
+        self.top_n = SIZE_TOP_SCORES
+        self._size_top_buf = torch.zeros(SIZE_TOP_SCORES, dtype=torch.float32, device=dev)
         self._size_scalars_pin = torch.zeros(3, dtype=torch.float32).pin_memory()
         self._size_scalars_np  = self._size_scalars_pin.numpy()
         self._size_scalars     = torch.zeros(3, dtype=torch.float32, device=dev)
-        smap_idx  = torch.tensor([T - 1 for T in size_map], dtype=torch.long, device=dev)
-        arange200 = torch.arange(200, dtype=torch.float32, device=dev)
-        zero200   = torch.zeros(200, dtype=torch.float32, device=dev)
+        self._size_smap_idx  = torch.tensor([min(T - 1, SIZE_TOP_SCORES - 1) for T in size_map], dtype=torch.long, device=dev)
+        self._size_arange200 = torch.arange(SIZE_TOP_SCORES, dtype=torch.float32, device=dev)
+        self._size_zero200   = torch.zeros(SIZE_TOP_SCORES, dtype=torch.float32, device=dev)
         def build():
-            mask = arange200 < self._size_scalars[2]
-            clean_top = torch.where(mask, self._size_top_buf, zero200)
-            exp_vals  = torch.where(mask, self._size_top_buf.exp(), zero200)
+            mask = self._size_arange200 < self._size_scalars[2]
+            clean_top = torch.where(mask, self._size_top_buf, self._size_zero200)
+            exp_vals  = torch.where(mask, self._size_top_buf.exp(), self._size_zero200)
             obs = torch.cat([
                 clean_top,
                 self._size_scalars[:2],
-                torch.cumsum(exp_vals, 0).index_select(0, smap_idx),
+                torch.cumsum(exp_vals, 0).index_select(0, self._size_smap_idx),
             ]).unsqueeze(0)
             return self._run(obs)
         with torch.cuda.stream(self._stream):
@@ -600,14 +605,16 @@ class _GraphedActor(torch.nn.Module):
             self._size_out = build()
 
     def run_top200(self, top_vals, n, cnet_step, initial_len_posi) -> int:
-        if n == 200:
+        if n == SIZE_TOP_SCORES:
             self._size_top_buf.copy_(top_vals)
         else:
             self._size_top_buf[:n].copy_(top_vals)
         self._size_scalars_np[:] = (cnet_step, initial_len_posi, n)
         self._size_scalars.copy_(self._size_scalars_pin, non_blocking=True)
         self._size_graph.replay()
-        return int(self._size_out.item())
+        action = int(self._size_out.item())
+        self.action_counts[action] += 1
+        return action
 
 
 class _PolicyWrapper(_GraphedActor):
@@ -664,7 +671,10 @@ class CustomTensorboardCallback(BaseCallback):
         self._size_action_pct_history = [[] for _ in range(len(SIZE_MAP))]
 
     def _on_training_start(self) -> None:
-        if args.val_at_start and not args.rl_checkpoint_path:  # default-tree reference at step 0 (off by default)
+        if args.warmstart_ddd_steps > 0 and args.freeze_width_steps > 0 and self.num_timesteps < args.freeze_width_steps:
+            if self.vec_norm is not None:
+                self.vec_norm.training = False
+        if (args.val_at_start or args.warmstart_ddd_steps > 0) and not args.rl_checkpoint_path:
             self._run_validation()
 
     @torch.no_grad()
@@ -691,12 +701,12 @@ class CustomTensorboardCallback(BaseCallback):
         saved_stable_kv = getattr(ea_model.ea_layer, "stable_kv", None)
         saved_ea_tree_mask = getattr(ea_model.ea_layer, "tree_mask", None)
 
-        if self.num_timesteps > 0:
+        if self.num_timesteps > 0 or args.warmstart_ddd_steps > 0:
             obs_rms = self.vec_norm.obs_rms if self.vec_norm is not None else None
             width_wrapper = _PolicyWrapper(self.model.policy, obs_rms).to(device).eval()
             size_wrapper  = _SizePolicyWrapper(self.model.policy, obs_rms).to(device).eval()
             width_wrapper.capture(device)
-            width_wrapper.capture_scores(device, [k * k for k in H_MAP if k] + [k for k in H_MAP if k])  # as evaluation
+            width_wrapper.capture_scores(device, sorted({args.beam_width} | {k * k for k in H_MAP if k} | {k for k in H_MAP if k}))  # as evaluation
             size_wrapper.capture(device)
             size_wrapper.capture_size_obs(device, SIZE_MAP)
             ea_model.dyn_width_ffn = width_wrapper
@@ -729,7 +739,7 @@ class CustomTensorboardCallback(BaseCallback):
                 total_wall_time  += time.time() - t0
                 total_new_tokens += int(new_token)
 
-            if self.num_timesteps == 0:
+            if self.num_timesteps == 0 and args.warmstart_ddd_steps == 0:
                 # Reachability check: a fixed policy asking for the reference tree (width 10,
                 # 8 layers, 60 tokens) via the policy path at validation settings, with the
                 # same host syncs as the real actors.
@@ -813,11 +823,18 @@ class CustomTensorboardCallback(BaseCallback):
             print(f"[Val @ {self.num_timesteps}] "
                   f"tokens/s_raw={tokens_per_s_raw:.2f} "
                   f"({total_new_tokens} tokens, wall={total_wall_time:.2f}s)")
-        if self.num_timesteps > 0:
+        if self.num_timesteps > 0 or args.warmstart_ddd_steps > 0:
             ckpt_path = os.path.join(self.save_path, f"ppo_speculative_decoder_controller_step_{self.num_timesteps}")
             self.model.save(ckpt_path)
             if self.vec_norm is not None:
                 self.vec_norm.save(ckpt_path + "_vecnorm.pkl")
+            import pickle
+            _env0 = self.model.env.venv.envs[0]
+            with open(ckpt_path + "_mappo_state.pkl", "wb") as _f:
+                pickle.dump({
+                    "ret_rms": self.model.ret_rms,
+                    "smdp_buf": list(getattr(_env0, "_smdp_buf", [])),
+                }, _f)
             if self.verbose > 0:
                 print(f"Checkpoint saved to {ckpt_path}")
 
@@ -853,8 +870,12 @@ class CustomTensorboardCallback(BaseCallback):
                 p.requires_grad_(not w_freeze)
             for p in s_params:
                 p.requires_grad_(not s_freeze)
+            # Keep VecNormalize obs_rms frozen while the warmstarted width actor is frozen so
+            # its DDD decision boundary does not drift during Stage 1.
+            if self.vec_norm is not None and args.warmstart_ddd_steps > 0:
+                self.vec_norm.training = not w_freeze
             if self.verbose > 0:
-                stage = ("stage-1 size RL (width frozen)" if w_freeze else
+                stage = ("stage-1 size RL (width + obs_rms frozen)" if w_freeze else
                          "stage-2 width RL (size frozen)" if s_freeze else
                          "stage-3 joint MAPPO")
                 if w_freeze or s_freeze or t < args.freeze_width_steps + args.freeze_size_after_width_steps + args.n_steps:
@@ -1095,6 +1116,19 @@ class SpeculativeDecodingEnv(gym.Env):
         self.mode = 0  # always start each cycle in width mode
         self.decision_pending = False
 
+        # Mirror topK_genrate's Static-KV CUDA-Graphed draft step so training reward matches fast inference
+        dg = getattr(self.model.ea_layer, "_draft_graph", None) if getattr(self.model.ea_layer, "use_draft_graph", False) else None
+        self._dg_active = False
+        self._dg_tree_anc = None
+        if dg is not None:
+            _L0 = past_key_values_ealayer[0][0].shape[2]
+            if _L0 < dg["max_kv"]:
+                dg["k_buf"][:, :, :_L0, :].copy_(past_key_values_ealayer[0][0])
+                dg["v_buf"][:, :, :_L0, :].copy_(past_key_values_ealayer[0][1])
+                self._dg_L0 = _L0
+                self._dg_cur_kv = _L0
+                self._dg_active = True
+
         _ev1 = torch.cuda.Event(enable_timing=True); _ev1.record(); _ev1.synchronize()
         self.time += _ev0.elapsed_time(_ev1) / 1000.0
 
@@ -1222,29 +1256,66 @@ class SpeculativeDecodingEnv(gym.Env):
                 else:
                     next_ea_ids = (draft_ids_sel + self.model.ea_layer.d2t[draft_ids_sel])[None]
 
-                if self.current_tree_mask_for_topk_loop is None:
-                    new_tree_mask = torch.eye(k, device=self.device)[None, None]
+                dg = getattr(self.model.ea_layer, "_draft_graph", None)
+                if getattr(self, "_dg_active", False) and dg is not None and (k in dg["per_k"]) and (self._dg_cur_kv + k <= dg["max_kv"]):
+                    B = next(_b for _b in dg["kv_buckets"] if _b >= self._dg_cur_kv + k)
+                    in_h, in_ids, in_pos, in_widx, in_mask = dg["per_k"][k]
+                    in_mask[:, :, :, :self._dg_L0].fill_(True)
+                    in_mask[:, :, :, self._dg_cur_kv:B].fill_(False)
+                    if self._dg_tree_anc is not None:
+                        inherited_b = self._dg_tree_anc[:, :, parent_in_prev, :]
+                        in_mask[:, :, :, self._dg_L0:self._dg_cur_kv].copy_(inherited_b)
+                        self._dg_tree_anc = torch.cat([inherited_b, dg["eye_bool"][k]], dim=3)
+                    else:
+                        self._dg_tree_anc = dg["eye_bool"][k]
+                    in_mask[:, :, :, self._dg_cur_kv:self._dg_cur_kv + k].copy_(dg["eye_bool"][k])
+
+                    in_h.copy_(next_ea_hidden)
+                    in_ids.copy_(next_ea_ids)
+                    in_pos.fill_(self.len_posi_for_topk_loop)
+                    in_widx.copy_(dg["arange_kv"][self._dg_cur_kv:self._dg_cur_kv + k])
+
+                    g, g_h, g_i, g_v = dg["graphs"][(k, B)]
+                    g.replay()
+                    out_hidden = g_h.clone()
+                    topk_index = g_i.clone()
+                    topk_p = g_v.clone()
+                    self._dg_cur_kv += k
+                    self.len_posi_for_topk_loop += 1
                 else:
-                    new_tree_mask = torch.cat(
-                        [self.current_tree_mask_for_topk_loop[:, :, parent_in_prev],
-                         torch.eye(k, device=self.device)[None, None]], dim=3)
-                self.current_tree_mask_for_topk_loop = new_tree_mask
+                    if getattr(self, "_dg_active", False) and dg is not None:
+                        self.current_past_key_values_ealayer = (
+                            (dg["k_buf"][:, :, :self._dg_cur_kv, :].clone(),
+                             dg["v_buf"][:, :, :self._dg_cur_kv, :].clone()),
+                        )
+                        self.current_tree_mask_for_topk_loop = (
+                            self._dg_tree_anc.float() if self._dg_tree_anc is not None else None
+                        )
+                        self._dg_active = False
 
-                self.model.ea_layer.tree_mask = new_tree_mask
-                pos_ids = self.len_posi_for_topk_loop + torch.zeros(k, device=self.device, dtype=torch.long)
+                    if self.current_tree_mask_for_topk_loop is None:
+                        new_tree_mask = torch.eye(k, device=self.device)[None, None]
+                    else:
+                        new_tree_mask = torch.cat(
+                            [self.current_tree_mask_for_topk_loop[:, :, parent_in_prev],
+                             torch.eye(k, device=self.device)[None, None]], dim=3)
+                    self.current_tree_mask_for_topk_loop = new_tree_mask
 
-                out_hidden, new_past_kv = self.model.ea_layer(
-                    next_ea_hidden, input_ids=next_ea_ids,
-                    past_key_values=self.current_past_key_values_ealayer,
-                    position_ids=pos_ids, use_cache=True,
-                )
-                self.len_posi_for_topk_loop += 1
-                self.current_past_key_values_ealayer = new_past_kv
+                    self.model.ea_layer.tree_mask = new_tree_mask
+                    pos_ids = self.len_posi_for_topk_loop + torch.zeros(k, device=self.device, dtype=torch.long)
 
-                last_headout = self.model.ea_layer.lm_head(self.model.ea_layer.norm(out_hidden[0]))
-                last_p = self.model.ea_layer.logsoftmax(last_headout)  # [k, vocab]
-                top = torch.topk(last_p, k, dim=-1)
-                topk_index, topk_p = top.indices, top.values           # [k, k] each
+                    out_hidden, new_past_kv = self.model.ea_layer(
+                        next_ea_hidden, input_ids=next_ea_ids,
+                        past_key_values=self.current_past_key_values_ealayer,
+                        position_ids=pos_ids, use_cache=True,
+                    )
+                    self.len_posi_for_topk_loop += 1
+                    self.current_past_key_values_ealayer = new_past_kv
+
+                    last_headout = self.model.ea_layer.lm_head(self.model.ea_layer.norm(out_hidden[0]))
+                    last_p = self.model.ea_layer.logsoftmax(last_headout)  # [k, vocab]
+                    top = torch.topk(last_p, k, dim=-1)
+                    topk_index, topk_p = top.indices, top.values           # [k, k] each
 
                 parent_scores = self.current_layer_scores[sel_idx]  # [k]
                 cu_scores     = topk_p + parent_scores[:, None]     # [k, k]
@@ -1290,34 +1361,30 @@ class SpeculativeDecodingEnv(gym.Env):
         else:
             _ev0 = torch.cuda.Event(enable_timing=True); _ev0.record()
 
-            # Decision cost: the size decision inference makes here (topK_genrate's size obs and
-            # synchronous graphed actor); its output is discarded, the action used is SB3's `action`
+            # Decision cost: matches cnets.topK_genrate (single scores_cat + topk + fused size graph)
+            _scores_cat_list = torch.cat([s.reshape(-1) for s in self.scores_list])
+            _top_indices = None
             dt = getattr(self, "decision_timers", None)
             if dt is not None:
                 if self.decision_pending:
                     dt["width"].result()
                     self.decision_pending = False
-                _sf = torch.cat([s.reshape(-1) for s in self.scores_list])
-                _so = torch.zeros(202 + len(SIZE_MAP), dtype=torch.float32, device=self.device)
-                _n = min(_sf.shape[0], 200)
-                _top = torch.topk(_sf.float(), _n).values
-                _so[:_n] = _top
-                _so[200] = self.cnet_step
-                _so[201] = self.input_len
-                _ex = torch.zeros(200, dtype=torch.float32, device=self.device)
-                _ex[:_n] = _top.exp()
-                _so[202:] = torch.cumsum(_ex, 0)[[T - 1 for T in SIZE_MAP]]
-                dt["size"](_so.unsqueeze(0))
+                _n = min(_scores_cat_list.shape[0], SIZE_TOP_SCORES)
+                _top = torch.topk(_scores_cat_list, _n)
+                _top_vals, _top_indices = _top.values.float(), _top.indices
+                dt["size"].run_top200(_top_vals, _n, self.cnet_step, self.current_input_ids.shape[1])
 
             total_tokens = SIZE_MAP[int(action)]
 
-            _scores_cat_list   = torch.cat([s.reshape(-1) for s in self.scores_list])
             _ss_token_cat_list = torch.cat([s.reshape(-1) for s in self.ss_token_list])
 
             _actual_total_tokens = min(_ss_token_cat_list.shape[0], total_tokens)
 
-            top_scores_indices        = torch.topk(_scores_cat_list, _actual_total_tokens, dim=-1).indices
-            top_scores_indices_sorted = torch.sort(top_scores_indices).values
+            if _top_indices is not None and _actual_total_tokens <= _top_indices.shape[0]:
+                top_scores_indices_sorted = torch.sort(_top_indices[:_actual_total_tokens]).values
+            else:
+                top_scores_indices        = torch.topk(_scores_cat_list, _actual_total_tokens, dim=-1).indices
+                top_scores_indices_sorted = torch.sort(top_scores_indices).values
 
             _draft_tokens_flat = _ss_token_cat_list[top_scores_indices_sorted]
             self.finalized_draft_tokens = torch.cat(
@@ -1330,28 +1397,41 @@ class SpeculativeDecodingEnv(gym.Env):
             _mask_index = torch.searchsorted(top_scores_indices_sorted, _draft_parents_flat - 1, right=False)
             _mask_index[_draft_parents_flat == 0] = -1
             _mask_index = _mask_index + 1
-            _mask_index_list_local = _mask_index.tolist()
 
-            _tree_mask_bool = torch.eye(_actual_total_tokens + 1).bool()
-            _tree_mask_bool[:, 0] = True
-            for i in range(_actual_total_tokens):
-                _tree_mask_bool[i + 1].add_(_tree_mask_bool[_mask_index_list_local[i]])
+            if getattr(self.model.ea_layer, "fast_tree_finalization", False):
+                _mask_index_list_local = _mask_index.cpu().numpy().tolist()
+                _n1 = _actual_total_tokens + 1
+                _tm_np = np.zeros((_n1, _n1), dtype=np.bool_)
+                _tm_np[:, 0] = True
+                _diag = np.arange(_n1)
+                _tm_np[_diag, _diag] = True
+                for i in range(_actual_total_tokens):
+                    _tm_np[i + 1] |= _tm_np[_mask_index_list_local[i]]
+                _tp_np = _tm_np.sum(axis=1, dtype=np.int64) - 1
+                self.finalized_tree_mask = torch.from_numpy(_tm_np)[None, None]
+                self.finalized_tree_position_ids = torch.from_numpy(_tp_np)
+                max_depth_int = int(_tp_np.max()) + 1
+                position_ids_list = _tp_np.tolist()
+            else:
+                _mask_index_list_local = _mask_index.tolist()
+                _tree_mask_bool = torch.eye(_actual_total_tokens + 1).bool()
+                _tree_mask_bool[:, 0] = True
+                for i in range(_actual_total_tokens):
+                    _tree_mask_bool[i + 1].add_(_tree_mask_bool[_mask_index_list_local[i]])
+                self.finalized_tree_mask         = _tree_mask_bool.float()[None, None]
+                self.finalized_tree_position_ids = torch.sum(_tree_mask_bool, dim=1) - 1
+                max_depth_int = int(torch.max(self.finalized_tree_position_ids).item()) + 1
+                position_ids_list = self.finalized_tree_position_ids.tolist()
 
-            self.finalized_tree_mask         = _tree_mask_bool.float()[None, None]
-            self.finalized_tree_position_ids = torch.sum(_tree_mask_bool, dim=1) - 1
-            max_depth    = torch.max(self.finalized_tree_position_ids) + 1
-            noleaf_index = torch.unique(_mask_index).tolist()
-            noleaf_num   = len(noleaf_index) - 1
-            leaf_num     = _actual_total_tokens - noleaf_num
+            noleaf_set = set(_mask_index_list_local)
+            noleaf_num = len(noleaf_set) - 1
+            leaf_num   = _actual_total_tokens - noleaf_num
 
-            retrieve_indices = torch.zeros(leaf_num, max_depth.item(), dtype=torch.long) - 1
-            retrieve_indices = retrieve_indices.tolist()
+            retrieve_indices = [[-1] * max_depth_int for _ in range(leaf_num)]
 
             rid = 0
-            position_ids_list = self.finalized_tree_position_ids.tolist()
-
             for i in range(_actual_total_tokens + 1):
-                if i not in noleaf_index:
+                if i not in noleaf_set:
                     cid   = i
                     depth = position_ids_list[i]
                     for j in reversed(range(depth + 1)):
@@ -1368,19 +1448,21 @@ class SpeculativeDecodingEnv(gym.Env):
                 retrieve_indices = sorted(retrieve_indices, key=custom_sort)
 
             retrieve_indices = torch.tensor(retrieve_indices, dtype=torch.long)
-            del _mask_index, _mask_index_list_local, noleaf_index, noleaf_num, leaf_num, max_depth, rid
+            del _mask_index, _mask_index_list_local, noleaf_set, noleaf_num, leaf_num, max_depth_int, rid
 
             self.finalized_retrieve_indices = retrieve_indices
 
             # --- Main model verification ---
-            self.model.base_model.model.tree_mask = self.finalized_tree_mask.to(self.device)
+            self.model.base_model.model.tree_mask = self.finalized_tree_mask.to(self.device, non_blocking=True)
             _final_drafts = self.finalized_draft_tokens.to(self.device)
+            _fast_greedy = getattr(self.model, "fast_sys", False) and (self.logits_processor is None)
 
             logits_verify, hidden_state_new_verify, _ = tree_decoding(
                 self.model, _final_drafts, self.past_key_values,
-                self.finalized_tree_position_ids.to(self.device),
+                self.finalized_tree_position_ids.to(self.device, non_blocking=True),
                 self.current_input_ids,
-                self.finalized_retrieve_indices.to(self.device)
+                self.finalized_retrieve_indices.to(self.device, non_blocking=True),
+                greedy=_fast_greedy,
             )
 
             # --- Evaluate posterior ---
@@ -1389,7 +1471,8 @@ class SpeculativeDecodingEnv(gym.Env):
             _candidates_verify       = draft_tokens_padded_verify[0, self.finalized_retrieve_indices]
 
             best_candidate_idx, accept_length, sample_p = evaluate_posterior(
-                logits_verify, _candidates_verify, self.logits_processor
+                logits_verify, _candidates_verify, self.logits_processor,
+                retrieve_indices=(self.finalized_retrieve_indices if _fast_greedy else None),
             )
             self.accept_length = accept_length
 
@@ -1411,9 +1494,8 @@ class SpeculativeDecodingEnv(gym.Env):
             self.new_token_count += accepted_tokens_sequence.shape[0]
 
             # --- Prepare for next cycle ---
-            retrieve_hidden_state_new = hidden_state_new_verify[:, self.finalized_retrieve_indices]
-            accepted_hidden_state_base_for_next_topk = retrieve_hidden_state_new[
-                :, best_candidate_idx, : self.accept_length + 1
+            accepted_hidden_state_base_for_next_topk = hidden_state_new_verify[
+                :, self.finalized_retrieve_indices[best_candidate_idx, : self.accept_length + 1]
             ]
             next_token_sampled_for_next_topk        = torch.argmax(sample_p)[None, None]
             self.accepted_hidden_state_base_for_next_topk = accepted_hidden_state_base_for_next_topk
@@ -1475,36 +1557,59 @@ class SpeculativeDecodingEnv(gym.Env):
         pass
 
 def _warmstart_from_ddd(env, vec_norm, model_rl, n_steps: int, device: str) -> None:
-    """Collect n_steps under DDD's stopping/width rule (k=10, stop from depth>=4 when
-    logsumexp(top-10) < -0.3), fit VecNormalize stats on them, and BC-pretrain the width actor,
-    size actor (anchored softly near 60) and critic before PPO starts."""
+    """Collect n_steps under DDD-style teacher (S={5,7,9,...}, x=warmstart_ddd_x, k=warmstart_width,
+    size=warmstart_size), fit VecNormalize stats on them, and BC-pretrain the width actor (with exact
+    1-step-ahead hindsight targets when pipelined), size actor, and critic before PPO starts."""
     import torch.nn.functional as F
-    k10_idx = min(range(len(H_MAP)), key=lambda i: (H_MAP[i] < 10, abs(H_MAP[i] - 10)))
-    s60_idx = min(range(len(SIZE_MAP)), key=lambda i: abs(SIZE_MAP[i] - 60))
-    min_stop_step = 4 if args.no_pipeline else 3  # both give min depth = 4 (same as DDD's first check at step 5)
+    target_w = args.warmstart_width if args.warmstart_width > 0 else args.beam_width
+    target_s = args.warmstart_size
+    k10_idx = min(range(len(H_MAP)), key=lambda i: (H_MAP[i] == 0, abs(H_MAP[i] - target_w)))
+    s60_idx = min(range(len(SIZE_MAP)), key=lambda i: abs(SIZE_MAP[i] - target_s))
+    ddd_steps = set(range(5, env.model.ea_layer.depth, 2))
+    ddd_x = float(args.warmstart_ddd_x)
+    beam_k = int(env.model.ea_layer.top_k)
 
-    raw_obs, modes, acts, rets, cur_idx = [], [], [], [], []
+    raw_obs, modes, acts, bc_valid, rets, cur_idx = [], [], [], [], [], []
     obs = vec_norm.reset()
     t0 = time.time()
+    prev_w_idx = None
     for step in range(n_steps):
         mode = env.mode
+        is_bc = True
         if mode == 0:
-            if env.cnet_step + 1 >= env.model.ea_layer.depth:
-                act = 0
-            elif env.cnet_step >= min_stop_step:
-                sc = env.current_layer_scores.reshape(-1).float()
-                beam = torch.topk(sc, min(10, sc.numel())).values
-                act = 0 if torch.logsumexp(beam, 0).item() < -0.3 else k10_idx
-            else:
-                act = k10_idx
-        else:
-            act = s60_idx if (step % 2 == 0) else random.randrange(len(SIZE_MAP))
+            cstep = env.cnet_step
+            sc = env.current_layer_scores.reshape(-1).float()
+            beam = torch.topk(sc, min(beam_k, sc.numel())).values
+            ddd_stop_now = (cstep + 1 in ddd_steps) and (torch.logsumexp(beam, 0).item() < ddd_x)
 
+            if args.no_pipeline:
+                act = 0 if (cstep + 1 >= env.model.ea_layer.depth or ddd_stop_now) else k10_idx
+            else:
+                # Pipelined mode: the observation at cnet_step = d-1 decides whether to expand layer d.
+                # If exact DDD stops at current layer d, retroactively set the previous step's (d-1)
+                # hindsight BC label to 0 and stop this rollout cycle right away (exclude this extra
+                # layer-d state from width BC since an exact DDD policy would not visit it).
+                if ddd_stop_now and prev_w_idx is not None:
+                    acts[prev_w_idx] = 0
+                    act = 0
+                    is_bc = False
+                elif cstep + 1 >= env.model.ea_layer.depth:
+                    act = 0
+                    is_bc = False  # masked to 0 anyway at last_layer
+                else:
+                    act = k10_idx
+        else:
+            # Pure DDD verify budget (~60) so SMDP v_bar, ret_rms, and critic are unpolluted.
+            act = s60_idx
+
+        idx_now = len(rets)
         raw_obs.append(vec_norm.get_original_obs()[0].copy())
         modes.append(mode)
         acts.append(act)
-        cur_idx.append(len(rets))
+        bc_valid.append(is_bc)
+        cur_idx.append(idx_now)
         rets.append(0.0)
+        prev_w_idx = idx_now if (mode == 0 and is_bc) else None
 
         obs, reward, dones, _ = vec_norm.step(np.array([act], dtype=np.int64))
         if dones[0]:
@@ -1512,6 +1617,7 @@ def _warmstart_from_ddd(env, vec_norm, model_rl, n_steps: int, device: str) -> N
             for idx in cur_idx:
                 rets[idx] = r
             cur_idx.clear()
+            prev_w_idx = None
 
     # Drop any incomplete trailing cycle and normalise all obs with the final obs_rms
     valid = len(rets) - len(cur_idx)
@@ -1519,6 +1625,7 @@ def _warmstart_from_ddd(env, vec_norm, model_rl, n_steps: int, device: str) -> N
     X = np.clip((X_raw - vec_norm.obs_rms.mean) / np.sqrt(vec_norm.obs_rms.var + 1e-8), -10.0, 10.0).astype(np.float32)
     M = np.asarray(modes[:valid], dtype=np.int64)
     A = np.asarray(acts[:valid], dtype=np.int64)
+    V = np.asarray(bc_valid[:valid], dtype=bool)
     R = np.asarray(rets[:valid], dtype=np.float32)
 
     if model_rl.value_norm and len(R) > 1:
@@ -1531,14 +1638,34 @@ def _warmstart_from_ddd(env, vec_norm, model_rl, n_steps: int, device: str) -> N
     else:
         R_norm = R
 
+    # Targeted soft distributions: avoid dumping 6-8%/layer probability onto huge k=20..100 widths
+    # while keeping logits smooth and well-conditioned for PPO exploration.
+    n_w = len(H_MAP)
+    n_s = len(SIZE_MAP)
+    other_w = max(n_w - 2, 1)
+    q_w_stop = torch.full((n_w,), 0.01 / other_w, device=device)
+    q_w_stop[0], q_w_stop[k10_idx] = 0.95, 0.04
+    q_w_stop /= q_w_stop.sum()
+    q_w_k10 = torch.full((n_w,), 0.01 / other_w, device=device)
+    q_w_k10[k10_idx], q_w_k10[0] = 0.95, 0.04
+    q_w_k10 /= q_w_k10.sum()
+
+    q_s = torch.full((n_s,), 0.02 / max(n_s - 1, 1), device=device)
+    q_s[s60_idx] = 0.80
+    for nb in (s60_idx - 1, s60_idx + 1):
+        if 0 <= nb < n_s:
+            q_s[nb] += 0.09
+    q_s /= q_s.sum()
+
     pol = model_rl.policy
     pol.train()
     opt = torch.optim.Adam(pol.parameters(), lr=1e-3)
     Xt = torch.as_tensor(X, device=device)
     Mt = torch.as_tensor(M, device=device)
     At = torch.as_tensor(A, device=device)
+    Vt = torch.as_tensor(V, device=device)
     Rt = torch.as_tensor(R_norm, device=device)
-    w_mask = (Mt == 0)
+    w_mask = (Mt == 0) & Vt
     s_mask = (Mt == 1)
 
     bs = 256
@@ -1546,28 +1673,33 @@ def _warmstart_from_ddd(env, vec_norm, model_rl, n_steps: int, device: str) -> N
         perm = torch.randperm(valid, device=device)
         for i in range(0, valid, bs):
             idx = perm[i:i + bs]
-            xb, mb, ab, rb = Xt[idx], Mt[idx], At[idx], Rt[idx]
+            xb, mb, ab, vb, rb = Xt[idx], Mt[idx], At[idx], Vt[idx], Rt[idx]
             loss = F.mse_loss(pol._compute_values(xb).squeeze(-1), rb)
-            wm = (mb == 0)
+            wm = (mb == 0) & vb
             if wm.any():
                 w_logits = pol.width_action_head(pol.width_net(xb[wm, 1:1 + WIDTH_OBS_DIM]))
-                loss = loss + F.cross_entropy(w_logits, ab[wm], label_smoothing=0.08)
+                w_tgt = torch.where((ab[wm] == 0).unsqueeze(-1), q_w_stop, q_w_k10)
+                loss = loss + -(w_tgt * F.log_softmax(w_logits, dim=-1)).sum(dim=-1).mean()
+                loss = loss + 1e-3 * (w_logits ** 2).mean()
             sm = (mb == 1)
             if sm.any():
                 s_logits = pol.size_action_head(pol.size_net(xb[sm, 1 + WIDTH_OBS_DIM:]))
-                s_tgt = torch.full((int(sm.sum()),), s60_idx, dtype=torch.long, device=device)
-                loss = loss + 0.5 * F.cross_entropy(s_logits, s_tgt, label_smoothing=0.25)
+                loss = loss + 0.5 * (-(q_s * F.log_softmax(s_logits, dim=-1)).sum(dim=-1).mean())
+                loss = loss + 1e-3 * (s_logits ** 2).mean()
             opt.zero_grad(); loss.backward(); opt.step()
 
     with torch.no_grad():
         w_pred = pol.width_action_head(pol.width_net(Xt[w_mask, 1:1 + WIDTH_OBS_DIM])).argmax(-1)
         w_acc = (w_pred == At[w_mask]).float().mean().item() * 100.0 if w_mask.any() else 0.0
+        w_stop_rate = (At[w_mask] == 0).float().mean().item() * 100.0 if w_mask.any() else 0.0
         v_pred = pol._compute_values(Xt).squeeze(-1)
         ev = 1.0 - ((Rt - v_pred).var() / (Rt.var() + 1e-8)).item()
     # Reset PPO optimizer state so BC Adam moments don't carry into PPO
     pol.optimizer = pol.optimizer_class(pol.parameters(), lr=model_rl.lr_schedule(1), **pol.optimizer_kwargs)
+    # Warmstart may stop mid-cycle; force a fresh prompt on PPO's initial env.reset().
+    env.finished_overall_generation = True
     print(f"[DDD warmstart] {valid} steps ({int(s_mask.sum())} cycles) in {time.time() - t0:.1f}s | "
-          f"width BC acc={w_acc:.1f}% | critic EV={ev:.2f} | size anchor={SIZE_MAP[s60_idx]}")
+          f"width BC acc={w_acc:.1f}% (stop_rate={w_stop_rate:.1f}%) | critic EV={ev:.2f} | size anchor={SIZE_MAP[s60_idx]}")
 
 
 if __name__ == '__main__':
@@ -1598,6 +1730,10 @@ if __name__ == '__main__':
     model.eval()
     model.ea_layer.size_map = SIZE_MAP  # size-policy obs budgets used by topK_genrate (validation)
     model.ea_layer.no_pipeline = args.no_pipeline  # topK_genrate's width path in validation
+    model.fast_sys = not args.no_fast_sys
+    model.ea_layer.fast_tree_finalization = not args.no_fast_sys
+    if not args.no_fast_sys and hasattr(model.ea_layer, "enable_draft_graph"):
+        model.ea_layer.enable_draft_graph(H_MAP)
     tokenizer = model.get_tokenizer()
 
     # Load dataset
@@ -1673,9 +1809,21 @@ if __name__ == '__main__':
     )
 
     if args.rl_checkpoint_path:
-        vec_norm = VecNormalize.load(args.rl_checkpoint_path[:-len(".zip")] + "_vecnorm.pkl", vec_env)
+        ckpt_base = args.rl_checkpoint_path[:-len(".zip")] if args.rl_checkpoint_path.endswith(".zip") else args.rl_checkpoint_path
+        vec_norm = VecNormalize.load(ckpt_base + "_vecnorm.pkl", vec_env)
         model_rl = MAPPO.load(args.rl_checkpoint_path, env=vec_norm, device=device,
                               custom_objects={"learning_rate": learning_rate_schedule, "lr_schedule": learning_rate_schedule})
+        state_pkl = ckpt_base + "_mappo_state.pkl"
+        if os.path.exists(state_pkl):
+            import pickle
+            with open(state_pkl, "rb") as _f:
+                _st_data = pickle.load(_f)
+            if "ret_rms" in _st_data:
+                model_rl.ret_rms = _st_data["ret_rms"]
+            if "smdp_buf" in _st_data and _st_data["smdp_buf"]:
+                env._smdp_buf.clear()
+                env._smdp_buf.extend(_st_data["smdp_buf"])
+            print(f"Restored MAPPO state (ret_rms + {len(env._smdp_buf)} smdp samples) from {state_pkl}")
         print(f"Resumed from {args.rl_checkpoint_path} at step {model_rl.num_timesteps}")
     else:
         model_rl = MAPPO(
@@ -1704,8 +1852,9 @@ if __name__ == '__main__':
     if not args.no_decision_cost:
         with torch.no_grad():
             _wt = _PolicyWrapper(model_rl.policy, vec_norm.obs_rms).to(device); _wt.capture(device)
-            _wt.capture_scores(device, [k * k for k in H_MAP if k] + [k for k in H_MAP if k])  # as evaluation
+            _wt.capture_scores(device, sorted({args.beam_width} | {k * k for k in H_MAP if k} | {k for k in H_MAP if k}))  # as evaluation
             _st = _SizePolicyWrapper(model_rl.policy, vec_norm.obs_rms).to(device); _st.capture(device)
+            _st.capture_size_obs(device, SIZE_MAP)
         env.decision_timers = {"width": _wt, "size": _st}
 
     if args.warmstart_ddd_steps > 0 and not args.rl_checkpoint_path:

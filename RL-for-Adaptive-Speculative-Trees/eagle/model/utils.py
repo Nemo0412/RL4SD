@@ -310,6 +310,7 @@ def tree_decoding(
         tree_position_ids,
         input_ids,
         retrieve_indices,
+        greedy=False,
 ):
     position_ids = tree_position_ids + input_ids.shape[1]
 
@@ -326,6 +327,11 @@ def tree_decoding(
             outputs["hidden_states"] = [x.to(ea_device) for x in outputs["hidden_states"]]
         hidden_state = torch.cat(outputs["hidden_states"], dim=-1)
 
+    if greedy:
+        # Avoid materializing the giant [leaf_num, max_depth, vocab] tensor;
+        # evaluate_posterior runs argmax once on [T+1, vocab] and gathers only 1D indices.
+        return tree_logits[0], hidden_state, outputs
+
     logits = tree_logits[0, retrieve_indices]
     return logits, hidden_state, outputs
 
@@ -337,6 +343,7 @@ def evaluate_posterior(
         logits: torch.Tensor,
         candidates: torch.Tensor,
         logits_processor,
+        retrieve_indices: torch.Tensor = None,
 ):
     """
     Evaluate the posterior probabilities of the candidates based on the provided logits and choose the best candidate.
@@ -345,7 +352,8 @@ def evaluate_posterior(
     probabilities to select the best candidate.
 
     Args:
-    - logits (torch.Tensor): Predicted logits of shape (batch_size, sequence_length, vocab_size).
+    - logits (torch.Tensor): Predicted logits of shape (batch_size, sequence_length, vocab_size),
+      or raw (tree_len, vocab_size) when retrieve_indices is provided in greedy mode.
     - candidates (torch.Tensor): Candidate token sequences.
     - temperature (float): Softmax temperature for probability scaling. A value of 0 indicates greedy decoding.
     - posterior_threshold (float): Threshold for posterior probability.
@@ -357,6 +365,19 @@ def evaluate_posterior(
     """
     # Greedy decoding based on temperature value
     if logits_processor is None:
+        if retrieve_indices is not None and logits.dim() == 2:
+            # Zero-copy greedy path: argmax once over T+1 tree nodes instead of leaf_num * max_depth rows
+            tree_argmax = torch.argmax(logits, dim=-1)
+            ret_gpu = retrieve_indices.to(logits.device, non_blocking=True)
+            pred_tokens = tree_argmax[ret_gpu[:, :-1].clamp(min=0)]
+            posterior_mask = (candidates[:, 1:].to(logits.device) == pred_tokens).int()
+            candidates_accept_length = (torch.cumprod(posterior_mask, dim=1)).sum(dim=1)
+            accept_length = candidates_accept_length.max()
+            if accept_length == 0:
+                best_candidate = torch.tensor(0, dtype=torch.long, device=candidates.device)
+            else:
+                best_candidate = torch.argmax(candidates_accept_length).to(torch.long)
+            return best_candidate, accept_length, logits[ret_gpu[best_candidate, accept_length]]
         # Find the tokens that match the maximum logits for each position in the sequence
         posterior_mask = (
                 candidates[:, 1:].to(logits.device) == torch.argmax(logits[:, :-1], dim=-1)
@@ -372,6 +393,69 @@ def evaluate_posterior(
         return best_candidate, accept_length, logits[best_candidate, accept_length]
 
     else:
+        raw_2d = (retrieve_indices is not None and logits.dim() == 2)
+        if raw_2d:
+            # Zero-sync fast rejection sampling for large trees: transfer tiny [leaf_num, max_depth]
+            # candidates once, fetch only the unique child probs per step, and renormalize gtp once on full rejection.
+            cand_cpu = candidates.tolist()
+            ret_cpu = retrieve_indices.tolist()
+            n_cand = len(cand_cpu)
+            max_len = len(cand_cpu[0])
+            accept_length = 1
+            accept_cand = [cand_cpu[0][0]]
+            best_candidate = 0
+            adjustflag = False
+            gtp = None
+            for i in range(1, max_len):
+                if i != accept_length:
+                    break
+                adjustflag = False
+                fi = -1
+                seen = set()
+                uniq_j = []
+                uniq_x = []
+                for j in range(n_cand):
+                    row = cand_cpu[j]
+                    if row[:accept_length] == accept_cand:
+                        if fi == -1:
+                            fi = j
+                        xi = row[i]
+                        if xi != -1 and xi not in seen:
+                            seen.add(xi)
+                            uniq_j.append(j)
+                            uniq_x.append(xi)
+                gt_logits = logits[ret_cpu[fi][i - 1]][None]
+                gt_logits = logits_processor(None, gt_logits)[0]
+                orig_gtp = torch.softmax(gt_logits.float(), dim=0)
+                gtp = orig_gtp.clone()
+                if uniq_x:
+                    px_list = gtp[torch.tensor(uniq_x, dtype=torch.long, device=gtp.device)].tolist()
+                    rem = 1.0
+                    rejected = []
+                    for j, xi, px_raw in zip(uniq_j, uniq_x, px_list):
+                        r = random.random()
+                        acp = (px_raw / rem) if rem > 0.0 else 0.0
+                        if r <= acp:
+                            accept_cand.append(xi)
+                            accept_length += 1
+                            best_candidate = j
+                            break
+                        else:
+                            rem = max(rem - px_raw, 0.0)
+                            rejected.append(xi)
+                            adjustflag = True
+                    if adjustflag and accept_length == i:
+                        gtp[torch.tensor(rejected, dtype=torch.long, device=gtp.device)] = 0
+                        s = gtp.sum()
+                        gtp = torch.where(s > 0, gtp / s.clamp(min=1e-12), orig_gtp)
+            if adjustflag and accept_length != max_len:
+                sample_p = gtp
+            else:
+                gt_logits = logits[ret_cpu[best_candidate][accept_length - 1]]
+                gt_logits = logits_processor(None, gt_logits)
+                sample_p = torch.softmax(gt_logits.float(), dim=0)
+            return torch.tensor(best_candidate), accept_length - 1, sample_p
+
         accept_length = 1
         accept_cand = candidates[0][:1]
         best_candidate = 0
@@ -452,8 +536,8 @@ def update_inference_inputs(
     # Update the current length tensor (currently only support batch size is 1)
     current_length_data.fill_(prev_input_len + tgt.shape[-2])
 
-    retrieve_hidden_state_new = hidden_state_new[:, retrieve_indices]
-    accept_hidden_state_new = retrieve_hidden_state_new[:, best_candidate, : accept_length + 1]
+    # Direct gather of only the accepted hidden states (avoids materializing [1, leaf_num, max_depth, H])
+    accept_hidden_state_new = hidden_state_new[:, retrieve_indices[best_candidate, : accept_length + 1]]
     #  llama3.1
     if model.policy_net!=None or model.dyn_token_ffn!=None:
         #last_hidden=accept_hidden_state_new[:, -1, :].squeeze()[-5120:]

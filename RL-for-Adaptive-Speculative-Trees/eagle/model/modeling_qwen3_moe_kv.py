@@ -578,11 +578,13 @@ class Qwen3Model(Qwen3PreTrainedModel):
             )
 
         if hasattr(self, "tree_mask") and self.tree_mask is not None:
-            tree_mask = self.tree_mask.to(combined_attention_mask.device)  # multi-GPU (device_map): mask may live on another GPU
+            tree_mask = self.tree_mask
+            if tree_mask.device != combined_attention_mask.device:
+                tree_mask = tree_mask.to(combined_attention_mask.device, non_blocking=True)
             tree_len = tree_mask.size(-1)
-            combined_attention_mask[:, :, -tree_len:, -tree_len:][
-                tree_mask == 0
-                ] = combined_attention_mask.min()
+            combined_attention_mask[:, :, -tree_len:, -tree_len:].masked_fill_(
+                tree_mask == 0, torch.finfo(combined_attention_mask.dtype).min
+            )
 
         return combined_attention_mask
 

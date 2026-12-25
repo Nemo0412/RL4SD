@@ -511,23 +511,24 @@ def load_rl_joint_model(model_path="", width_map=None, size_map=None):
                 self._host_out.copy_(out, non_blocking=True)
                 self._done.record()
 
-        def capture_size_obs(self, dev, size_map):
-            """Capture fused size-obs construction (masked top-200 + cumsum exp) -> norm -> MLP -> argmax."""
-            self._size_top_buf = torch.zeros(200, dtype=torch.float32, device=dev)
+        def capture_size_obs(self, dev, size_map, top_n=200):
+            """Capture fused size-obs construction (masked top-N + cumsum exp) -> norm -> MLP -> argmax."""
+            self.top_n = int(top_n)
+            self._size_top_buf = torch.zeros(self.top_n, dtype=torch.float32, device=dev)
             self._size_scalars_pin = torch.zeros(3, dtype=torch.float32).pin_memory()
             self._size_scalars_np  = self._size_scalars_pin.numpy()
             self._size_scalars     = torch.zeros(3, dtype=torch.float32, device=dev)
-            smap_idx  = torch.tensor([T - 1 for T in size_map], dtype=torch.long, device=dev)
-            arange200 = torch.arange(200, dtype=torch.float32, device=dev)
-            zero200   = torch.zeros(200, dtype=torch.float32, device=dev)
+            self._size_smap_idx  = torch.tensor([min(T - 1, self.top_n - 1) for T in size_map], dtype=torch.long, device=dev)
+            self._size_arange200 = torch.arange(self.top_n, dtype=torch.float32, device=dev)
+            self._size_zero200   = torch.zeros(self.top_n, dtype=torch.float32, device=dev)
             def build():
-                mask = arange200 < self._size_scalars[2]
-                clean_top = torch.where(mask, self._size_top_buf, zero200)
-                exp_vals  = torch.where(mask, self._size_top_buf.exp(), zero200)
+                mask = self._size_arange200 < self._size_scalars[2]
+                clean_top = torch.where(mask, self._size_top_buf, self._size_zero200)
+                exp_vals  = torch.where(mask, self._size_top_buf.exp(), self._size_zero200)
                 obs = torch.cat([
                     clean_top,
                     self._size_scalars[:2],
-                    torch.cumsum(exp_vals, 0).index_select(0, smap_idx),
+                    torch.cumsum(exp_vals, 0).index_select(0, self._size_smap_idx),
                 ]).unsqueeze(0)
                 return self._run(obs)
             with torch.cuda.stream(self._stream):
@@ -540,7 +541,7 @@ def load_rl_joint_model(model_path="", width_map=None, size_map=None):
 
         def run_top200(self, top_vals, n, cnet_step, initial_len_posi):
             """Run fused size obs + policy graph from pre-computed top-n scores (avoids eager obs & dup topk)."""
-            if n == 200:
+            if n == self.top_n:
                 self._size_top_buf.copy_(top_vals)
             else:
                 self._size_top_buf[:n].copy_(top_vals)
@@ -554,12 +555,14 @@ def load_rl_joint_model(model_path="", width_map=None, size_map=None):
                               action_map=H_MAP).to(dev).eval()
     size_ffn  = _GraphedActor(size_net, size_head, slice(1 + width_dim, 1 + width_dim + size_dim),
                               action_map=SIZE_MAP).to(dev).eval()
+    size_top_n = size_dim - 2 - len(SIZE_MAP)
+    size_ffn.top_n = size_top_n
     with torch.no_grad():
         width_ffn.capture(dev)
         # layer sizes after a width-k expansion, plus the first layer's (top_k nodes)
-        width_ffn.capture_scores(dev, [k * k for k in H_MAP if k] + [k for k in H_MAP if k])
+        width_ffn.capture_scores(dev, sorted({10, 20, 24} | {k * k for k in H_MAP if k} | {k for k in H_MAP if k}))
         size_ffn.capture(dev)
-        size_ffn.capture_size_obs(dev, SIZE_MAP)
+        size_ffn.capture_size_obs(dev, SIZE_MAP, top_n=size_top_n)
     print(f"Loaded joint policy from {model_path} (width obs {width_dim}, size obs {size_dim}, "
           f"{width_head.out_features} width / {size_head.out_features} size actions)")
     return width_ffn, size_ffn
@@ -610,10 +613,15 @@ def enable_eager_policy(model) -> None:
 
     if real_s is not None:
         class _EagerSize(nn.Module):
+            top_n = getattr(real_s, "top_n", 200)
             def forward(self, obs):
                 return real_s.action_map[int(real_s._run(obs).item())]
 
         model.dyn_size_ffn = _EagerSize()
+
+    model.fast_sys = False
+    model.ea_layer.fast_tree_finalization = False
+    model.ea_layer.use_draft_graph = False
 
 def load_rl_depth_model(model_path=""):
     model = PPO.load(model_path,device="cpu")
@@ -744,6 +752,11 @@ class EaModel(nn.Module):
             load_=self.ea_layer.load_state_dict(ea_layer_state_dict, strict=False)
         self.ea_layer.to(self.base_model.dtype).to(device)
         self.ea_layer.init_tree()
+        self.fast_sys = bool(use_dyn_joint)
+        if use_dyn_joint:
+            self.ea_layer.fast_tree_finalization = True
+            if hasattr(self.ea_layer, "enable_draft_graph"):
+                self.ea_layer.enable_draft_graph(width_map or list(range(0, 101, 10)))
 
     def get_tokenizer(self):
         """Get the tokenizer of the base model.
@@ -976,6 +989,7 @@ class EaModel(nn.Module):
 
             draft_tokens = draft_tokens.to(input_ids.device)
             # with Timer("tree_decoding"):
+            _fast_verify = getattr(self, "fast_sys", False)
             logits, hidden_state_new, outputs = tree_decoding(
                 self,
                 draft_tokens,
@@ -983,13 +997,15 @@ class EaModel(nn.Module):
                 tree_position_ids,
                 input_ids,
                 retrieve_indices,
+                greedy=_fast_verify,
             )
             # retrieve_indices=tree_buffers["retrieve_indices"]
             # logits = logits[0, retrieve_indices]
             draft_tokens = torch.cat((draft_tokens, padding), dim=1)
             candidates = draft_tokens[0, retrieve_indices]
             best_candidate, accept_length, sample_p = evaluate_posterior(
-                logits, candidates, logits_processor
+                logits, candidates, logits_processor,
+                retrieve_indices=(retrieve_indices if _fast_verify else None),
             )
             # print(accept_length)
             # with Timer("update_inference_inputs"):
@@ -1167,6 +1183,7 @@ class EaModel(nn.Module):
 
             draft_tokens = draft_tokens.to(input_ids.device)
             # with Timer("tree_decoding"):
+            _fast_verify = getattr(self, "fast_sys", False)
             logits, hidden_state_new, outputs = tree_decoding(
                 self,
                 draft_tokens,
@@ -1174,13 +1191,15 @@ class EaModel(nn.Module):
                 tree_position_ids,
                 input_ids,
                 retrieve_indices,
+                greedy=_fast_verify,
             )
             # retrieve_indices=tree_buffers["retrieve_indices"]
             # logits = logits[0, retrieve_indices]
             draft_tokens = torch.cat((draft_tokens, padding), dim=1)
             candidates = draft_tokens[0, retrieve_indices]
             best_candidate, accept_length, sample_p = evaluate_posterior(
-                logits, candidates, logits_processor
+                logits, candidates, logits_processor,
+                retrieve_indices=(retrieve_indices if _fast_verify else None),
             )
             # print(accept_length)
             # with Timer("update_inference_inputs"):

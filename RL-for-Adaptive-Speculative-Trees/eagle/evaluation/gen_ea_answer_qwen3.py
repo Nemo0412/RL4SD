@@ -135,6 +135,13 @@ def get_model_answers(
     if args.ddd:  # DDD baseline, arXiv 2409.00142: S={5,7,9}, x=-0.3 (run with --depth 10 --top-k 10 --total-token 60)
         model.ea_layer.ddd_steps, model.ea_layer.ddd_x = {5, 7, 9}, -0.3
     model.ea_layer.no_pipeline = args.no_pipeline  # sequential width policy (trained with rl_joint --no_pipeline)
+    if args.fast_sys:
+        model.fast_sys = True
+        model.ea_layer.fast_tree_finalization = True
+        if not args.no_draft_graph and hasattr(model.ea_layer, "enable_draft_graph"):
+            model.ea_layer.enable_draft_graph(args.width_map or [args.top_k])
+    if args.no_draft_graph:
+        model.ea_layer.use_draft_graph = False
     if args.eager:
         from eagle.model.ea_model import enable_eager_policy
         enable_eager_policy(model)
@@ -158,6 +165,12 @@ def get_model_answers(
             def forward(self, obs):
                 if args.replay_actions: return next(_si)
                 t = int(_s(obs)); _rec["size"].append(t); return t
+            def run_top200(self, top_vals, n, cnet_step, initial_len_posi):
+                if args.replay_actions: return next(_si)
+                t = int(_s.run_top200(top_vals, n, cnet_step, initial_len_posi))
+                _rec["size"].append(t); return t
+        if not args.replay_actions and not hasattr(_s, "run_top200"):
+            delattr(_Size, "run_top200")
         model.dyn_width_ffn, model.dyn_size_ffn = _Width(), _Size()
     print('Check model training state:', model.training)
 
@@ -187,6 +200,7 @@ def get_model_answers(
                 messages,
                 tokenize=False,
                 add_generation_prompt=True,
+                enable_thinking=False,
             )
             input_ids = tokenizer([prompt],add_special_tokens=False,).input_ids
             input_ids=[input_ids[0][:1920]]
@@ -467,6 +481,8 @@ if __name__ == "__main__":
     parser.add_argument("--replay_actions", type=str, default=None, help="replay decisions saved with --log_actions instead of running the policies")
     parser.add_argument("--no_pipeline", action="store_true", help="width policy decides each layer from its own scores, without one-layer-ahead overlap")
     parser.add_argument("--eager", action="store_true", help="run joint policy eagerly without CUDA graph or pipeline overlap (exact same trees)")
+    parser.add_argument("--fast_sys", action="store_true", help="enable Opt1+2+3 system optimizations (zero-copy verify + fast tree mask + Static-KV draft graph) for any baseline/method")
+    parser.add_argument("--no_draft_graph", action="store_true", help="disable Static-KV draft CUDA graph (for ablation)")
     parser.add_argument("--ablate", choices=["V", "W", "D", "VD"], default=None, help="switch joint-policy agents off: V = size only, W = width only, D = width stop-or-10 only, VD = size + width stop-or-10")
     parser.add_argument("--token_model",type=str,default="")
     parser.add_argument("--depth_model",type=str,default="")

@@ -22,6 +22,7 @@ import copy
 import os
 # os.environ["CUDA_VISIBLE_DEVICES"] = "5"
 import math
+import numpy as np
 from typing import List, Optional, Tuple, Union
 import torch.nn.functional as F
 import torch.utils.checkpoint
@@ -662,6 +663,98 @@ class Model(nn.Module):
     def reset_kv(self):
         self.stable_kv = None
 
+    def enable_draft_graph(self, widths, kv_buckets=(640, 1280, 2304)):
+        """Capture Static-KV CUDA graphs for the single-layer EAGLE-3 draft step.
+
+        Each graph executes: embed -> layernorm -> qkv -> RoPE -> static KV scatter ->
+        SDPA (GQA bool mask) -> o_proj -> MLP -> norm -> lm_head -> log_softmax -> topk.
+        Falls back transparently to eager forward if a runtime width or KV length is
+        outside the captured set.
+        """
+        if getattr(self.config, "pretraining_tp", 1) != 1:
+            return
+        dev = self.embed_tokens.weight.device
+        dtype = self.lm_head.weight.dtype
+        attn = self.midlayer.self_attn
+        mlp = self.midlayer.mlp
+        n_heads, n_kv, hd = attn.num_heads, attn.num_key_value_heads, attn.head_dim
+        max_kv = max(kv_buckets)
+        # Ensure rotary cache covers max_kv on GPU
+        if attn.rotary_emb.max_seq_len_cached < max_kv or attn.rotary_emb.cos_cached.device != dev:
+            attn.rotary_emb._set_cos_sin_cache(max_kv, device=dev, dtype=dtype)
+        cos_full = attn.rotary_emb.cos_cached[:, :, :max_kv, :].to(device=dev, dtype=dtype).contiguous()
+        sin_full = attn.rotary_emb.sin_cached[:, :, :max_kv, :].to(device=dev, dtype=dtype).contiguous()
+
+        k_buf = torch.zeros(1, n_kv, max_kv, hd, dtype=dtype, device=dev)
+        v_buf = torch.zeros(1, n_kv, max_kv, hd, dtype=dtype, device=dev)
+        arange_kv = torch.arange(max_kv, dtype=torch.long, device=dev)
+        widths_sorted = sorted({int(w) for w in widths if int(w) > 0} | {int(self.top_k)})
+
+        per_k = {}
+        graphs = {}
+        eye_bool = {}
+        with torch.no_grad():
+            for k in widths_sorted:
+                in_h = torch.zeros(1, k, self.hidden_size, dtype=dtype, device=dev)
+                in_ids = torch.zeros(1, k, dtype=torch.long, device=dev)
+                in_pos = torch.zeros(1, k, dtype=torch.long, device=dev)
+                in_widx = torch.arange(k, dtype=torch.long, device=dev)
+                in_mask = torch.zeros(1, 1, k, max_kv, dtype=torch.bool, device=dev)
+                in_mask[:, :, :, 0] = True  # valid non-empty mask row during capture
+                eye_bool[k] = torch.eye(k, dtype=torch.bool, device=dev)[None, None]
+                per_k[k] = (in_h, in_ids, in_pos, in_widx, in_mask)
+
+                for B in kv_buckets:
+                    k_view = k_buf[:, :, :B, :]
+                    v_view = v_buf[:, :, :B, :]
+                    m_view = in_mask[:, :, :, :B]
+                    cos_b = cos_full[:, :, :B, :]
+                    sin_b = sin_full[:, :, :B, :]
+
+                    def _step(k=k, in_h=in_h, in_ids=in_ids, in_pos=in_pos, in_widx=in_widx,
+                              k_view=k_view, v_view=v_view, m_view=m_view, cos_b=cos_b, sin_b=sin_b):
+                        emb = self.embed_tokens(in_ids).to(in_h.dtype)
+                        if self.midlayer.norm_before_residual:
+                            h = self.midlayer.hidden_norm(in_h)
+                            res = h
+                        else:
+                            res = in_h
+                            h = self.midlayer.hidden_norm(in_h)
+                        emb = self.midlayer.input_layernorm(emb)
+                        cat = torch.cat((emb, h), dim=-1)
+                        q = attn.q_proj(cat).view(1, k, n_heads, hd).transpose(1, 2)
+                        kn = attn.k_proj(cat).view(1, k, n_kv, hd).transpose(1, 2)
+                        vn = attn.v_proj(cat).view(1, k, n_kv, hd).transpose(1, 2)
+                        q, kn = apply_rotary_pos_emb(q, kn, cos_b, sin_b, in_pos)
+                        k_buf.index_copy_(2, in_widx, kn)
+                        v_buf.index_copy_(2, in_widx, vn)
+                        ao = F.scaled_dot_product_attention(q, k_view, v_view, attn_mask=m_view, enable_gqa=True)
+                        ao = ao.transpose(1, 2).contiguous().view(1, k, n_heads * hd)
+                        h = res + attn.o_proj(ao)
+                        h = h + mlp(self.midlayer.post_attention_layernorm(h))
+                        lp = self.logsoftmax(self.lm_head(self.norm(h[0])))
+                        top = torch.topk(lp, k, dim=-1)
+                        return h, top.indices, top.values
+
+                    for _ in range(3):
+                        _step()
+                    torch.cuda.synchronize(dev)
+                    g = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g):
+                        out_h, out_i, out_v = _step()
+                    graphs[(k, B)] = (g, out_h, out_i, out_v)
+
+        self._draft_graph = {
+            "k_buf": k_buf, "v_buf": v_buf, "arange_kv": arange_kv,
+            "kv_buckets": tuple(sorted(kv_buckets)), "max_kv": max_kv,
+            "per_k": per_k, "graphs": graphs, "eye_bool": eye_bool,
+            "cos_full": cos_full, "sin_full": sin_full,
+        }
+        self.use_draft_graph = True
+
+    def disable_draft_graph(self):
+        self.use_draft_graph = False
+
     @torch.no_grad()
     def topK_genrate(self, hidden_states, input_ids, head, logits_processor, depth=-1, total_token=-1, obs_tensor=None, policy_net=None, dyn_token_ffn=None, dyn_depth_ffn=None, dyn_width_ffn=None, dyn_size_ffn=None):
         dev = self.embed_tokens.weight.device
@@ -720,25 +813,41 @@ class Model(nn.Module):
         cnet_step = 0
         N = 50
 
-        obs_gpu = torch.zeros(1, 2 * N + 3, dtype=torch.float32, device=dev)
-        _scalars_pin = torch.zeros(3, dtype=torch.float32).pin_memory()
-        _scalars_np  = _scalars_pin.numpy()  # zero-copy view into pinned memory
-
         def _fill_width_obs():
+            # Lazily allocate pinned/GPU scratch buffers only when legacy eager width obs is used
+            if getattr(self, "_width_obs_dev", None) != dev:
+                self._obs_gpu = torch.zeros(1, 2 * N + 3, dtype=torch.float32, device=dev)
+                self._scalars_pin = torch.zeros(3, dtype=torch.float32).pin_memory()
+                self._scalars_np = self._scalars_pin.numpy()  # zero-copy view into pinned memory
+                self._width_obs_dev = dev
+            obs_gpu = self._obs_gpu
             # Top-N sorted scores, zero-padded when the layer has fewer than N (as rl_joint's _pad_sorted)
             n = min(N, current_layer_scores.numel())
             if n < N:
                 obs_gpu[0, :2*N].zero_()
             obs_gpu[0, :n]    = torch.topk(current_layer_scores.float().reshape(-1), n).values
             obs_gpu[0, N:N+n] = torch.topk(current_layer_local.float().reshape(-1), n).values
-            _scalars_np[:] = (cnet_step, len_posi, total_candidates)
-            obs_gpu[0, 2*N:2*N+3].copy_(_scalars_pin, non_blocking=True)
+            self._scalars_np[:] = (cnet_step, len_posi, total_candidates)
+            obs_gpu[0, 2*N:2*N+3].copy_(self._scalars_pin, non_blocking=True)
+            return obs_gpu
 
         # Wrappers with launch()/result() decide one layer ahead: the width for layer i+1 is
         # launched from layer i's obs and read back at layer i+1, so the host only waits on the
         # policy kernels while layer i's EA forward is still queued on the GPU.
         width_one_ahead = dyn_width_ffn is not None and hasattr(dyn_width_ffn, "launch") and not getattr(self, "no_pipeline", False)
         width_pending = False
+
+        # Optional Static-KV CUDA-Graphed draft step engine (enabled via enable_draft_graph)
+        dg = getattr(self, "_draft_graph", None) if getattr(self, "use_draft_graph", False) else None
+        dg_active = False
+        dg_tree_anc = None
+        if dg is not None:
+            L0 = past_kv[0][0].shape[2]
+            if L0 < dg["max_kv"]:
+                dg["k_buf"][:, :, :L0, :].copy_(past_kv[0][0])
+                dg["v_buf"][:, :, :L0, :].copy_(past_kv[0][1])
+                dg_cur_kv = L0
+                dg_active = True
 
         for _ in range(depth):
             # DDD (Dynamic Depth Decoding, arXiv 2409.00142, Alg. 1): before draft step cnet_step+1, if it is in
@@ -761,8 +870,7 @@ class Model(nn.Module):
                         dyn_width_ffn.launch_scores(current_layer_scores, current_layer_local,
                                                     (cnet_step, len_posi, total_candidates))
                     else:
-                        _fill_width_obs()
-                        dyn_width_ffn.launch(obs_gpu)
+                        dyn_width_ffn.launch(_fill_width_obs())
                     width_pending = True
 
             elif dyn_width_ffn is not None and hasattr(dyn_width_ffn, "launch_scores"):
@@ -773,8 +881,7 @@ class Model(nn.Module):
                 if k == 0: break
 
             elif dyn_width_ffn is not None:
-                _fill_width_obs()
-                k = min(dyn_width_ffn(obs_gpu), n_curr)
+                k = min(dyn_width_ffn(_fill_width_obs()), n_curr)
                 if k == 0: break
 
             # Select top-k parents from current layer by cumulative score
@@ -788,26 +895,64 @@ class Model(nn.Module):
             else:
                 next_input_ids = (draft_ids_sel + self.d2t[draft_ids_sel])[None]
 
-            # Tree mask: each of the k selected nodes attends to its own ancestry chain
-            if current_tree_mask is None:
-                new_tree_mask = torch.eye(k, device=dev)[None, None]
+            if dg_active and (k in dg["per_k"]) and (dg_cur_kv + k <= dg["max_kv"]):
+                # Pick smallest KV bucket covering dg_cur_kv + k
+                B = None
+                for _b in dg["kv_buckets"]:
+                    if _b >= dg_cur_kv + k:
+                        B = _b
+                        break
+                in_h, in_ids, in_pos, in_widx, in_mask = dg["per_k"][k]
+                in_mask[:, :, :, :L0].fill_(True)
+                in_mask[:, :, :, dg_cur_kv:B].fill_(False)
+                if dg_tree_anc is not None:
+                    inherited_b = dg_tree_anc[:, :, parent_in_prev, :]
+                    in_mask[:, :, :, L0:dg_cur_kv].copy_(inherited_b)
+                    dg_tree_anc = torch.cat([inherited_b, dg["eye_bool"][k]], dim=3)
+                else:
+                    dg_tree_anc = dg["eye_bool"][k]
+                in_mask[:, :, :, dg_cur_kv:dg_cur_kv + k].copy_(dg["eye_bool"][k])
+
+                in_h.copy_(next_ea_hidden)
+                in_ids.copy_(next_input_ids)
+                in_pos.fill_(len_posi)
+                in_widx.copy_(dg["arange_kv"][dg_cur_kv:dg_cur_kv + k])
+
+                g, g_h, g_i, g_v = dg["graphs"][(k, B)]
+                g.replay()
+                out_hidden = g_h.clone()
+                topk_index = g_i.clone()
+                topk_p = g_v.clone()
+                dg_cur_kv += k
+                len_posi += 1
             else:
-                inherited = current_tree_mask[:, :, parent_in_prev]
-                new_tree_mask = torch.cat([inherited, torch.eye(k, device=dev)[None, None]], dim=3)
-            current_tree_mask = new_tree_mask
-            self.tree_mask = new_tree_mask
+                if dg_active:
+                    # Seamless fallback to eager if k was clamped outside graphed widths or KV exceeded max_kv
+                    past_kv = ((dg["k_buf"][:, :, :dg_cur_kv, :].clone(),
+                                dg["v_buf"][:, :, :dg_cur_kv, :].clone()),)
+                    current_tree_mask = dg_tree_anc.float() if dg_tree_anc is not None else None
+                    dg_active = False
 
-            pos_ids = len_posi + torch.zeros(k, device=dev, dtype=torch.long)
-            out_hidden, past_kv = self(
-                next_ea_hidden, input_ids=next_input_ids,
-                past_key_values=past_kv, position_ids=pos_ids, use_cache=True,
-            )
-            len_posi += 1
+                # Tree mask: each of the k selected nodes attends to its own ancestry chain
+                if current_tree_mask is None:
+                    new_tree_mask = torch.eye(k, device=dev)[None, None]
+                else:
+                    inherited = current_tree_mask[:, :, parent_in_prev]
+                    new_tree_mask = torch.cat([inherited, torch.eye(k, device=dev)[None, None]], dim=3)
+                current_tree_mask = new_tree_mask
+                self.tree_mask = new_tree_mask
 
-            last_headout = self.lm_head(self.norm(out_hidden[0]))
-            last_p = self.logsoftmax(last_headout)  # [k, vocab]
-            top = torch.topk(last_p, k, dim=-1)
-            topk_index, topk_p = top.indices, top.values  # [k, k]
+                pos_ids = len_posi + torch.zeros(k, device=dev, dtype=torch.long)
+                out_hidden, past_kv = self(
+                    next_ea_hidden, input_ids=next_input_ids,
+                    past_key_values=past_kv, position_ids=pos_ids, use_cache=True,
+                )
+                len_posi += 1
+
+                last_headout = self.lm_head(self.norm(out_hidden[0]))
+                last_p = self.logsoftmax(last_headout)  # [k, vocab]
+                top = torch.topk(last_p, k, dim=-1)
+                topk_index, topk_p = top.indices, top.values  # [k, k]
 
             parent_scores = current_layer_scores[sel_idx]   # [k]
             cu_scores = topk_p + parent_scores[:, None]     # [k, k]
@@ -836,26 +981,27 @@ class Model(nn.Module):
         # Size policy: override total_tokens (obs layout matches rl_joint _get_obs_size)
         _top_indices = None
         if dyn_size_ffn is not None:
-            _n = min(scores_cat.shape[0], 200)
-            _top = torch.topk(scores_cat.float(), _n)
-            _top_vals, _top_indices = _top.values, _top.indices
+            _cap = int(getattr(dyn_size_ffn, "top_n", 200))
+            _n = min(scores_cat.shape[0], _cap)
+            _top = torch.topk(scores_cat, _n)
+            _top_vals, _top_indices = _top.values.float(), _top.indices
             if hasattr(dyn_size_ffn, "run_top200"):
                 total_tokens = int(dyn_size_ffn.run_top200(_top_vals, _n, cnet_step, initial_len_posi))
             else:
                 _smap = tuple(getattr(self, "size_map", (25, 50, 60, 75, 100, 125, 150, 175, 200)))
                 _cache = getattr(self, "_smap_idx_cache", None)
-                if _cache is None or _cache[0] != (_smap, dev):
-                    _smap_idx = torch.tensor([T - 1 for T in _smap], dtype=torch.long, device=dev)
-                    self._smap_idx_cache = ((_smap, dev), _smap_idx)
+                if _cache is None or _cache[0] != (_smap, _cap, dev):
+                    _smap_idx = torch.tensor([min(T - 1, _cap - 1) for T in _smap], dtype=torch.long, device=dev)
+                    self._smap_idx_cache = ((_smap, _cap, dev), _smap_idx)
                 else:
                     _smap_idx = _cache[1]
-                _size_obs = torch.zeros(202 + len(_smap), dtype=torch.float32, device=dev)
+                _size_obs = torch.zeros(_cap + 2 + len(_smap), dtype=torch.float32, device=dev)
                 _size_obs[:_n] = _top_vals
-                _size_obs[200] = cnet_step
-                _size_obs[201] = initial_len_posi
-                _exp = torch.zeros(200, dtype=torch.float32, device=dev)
+                _size_obs[_cap] = cnet_step
+                _size_obs[_cap + 1] = initial_len_posi
+                _exp = torch.zeros(_cap, dtype=torch.float32, device=dev)
                 _exp[:_n] = _top_vals.exp()  # zero beyond _n, so budgets above _n sum all candidates
-                _size_obs[202:] = torch.cumsum(_exp, 0).index_select(0, _smap_idx)
+                _size_obs[_cap + 2:] = torch.cumsum(_exp, 0).index_select(0, _smap_idx)
                 total_tokens = int(dyn_size_ffn(_size_obs.unsqueeze(0)))
 
         # Finalization: select top-total_tokens by cumulative score, build tree
@@ -874,29 +1020,47 @@ class Model(nn.Module):
         mask_index = torch.searchsorted(top_scores_index, draft_parents - 1, right=False)
         mask_index[draft_parents == 0] = -1
         mask_index = mask_index + 1
-        mask_index_list = mask_index.tolist()
 
-        tree_mask = torch.eye(total_tokens + 1).bool()
-        tree_mask[:, 0] = True
-        for i in range(total_tokens):
-            tree_mask[i + 1].add_(tree_mask[mask_index_list[i]])
-
-        tree_position_ids = torch.sum(tree_mask, dim=1) - 1
-        tree_mask = tree_mask.float()[None, None]
-        draft_tokens = draft_tokens[None]
+        if getattr(self, "fast_tree_finalization", False):
+            # Fast L1-cache NumPy bool tree_mask + retrieve_indices (4x smaller H2D transfer, ~5x faster on T>=127)
+            mask_index_np = mask_index.cpu().numpy()
+            mask_index_list = mask_index_np.tolist()
+            n1 = total_tokens + 1
+            tm_np = np.zeros((n1, n1), dtype=np.bool_)
+            tm_np[:, 0] = True
+            idx_diag = np.arange(n1)
+            tm_np[idx_diag, idx_diag] = True
+            for i in range(total_tokens):
+                tm_np[i + 1] |= tm_np[mask_index_list[i]]
+            tp_np = tm_np.sum(axis=1, dtype=np.int64) - 1
+            tree_mask = torch.from_numpy(tm_np)[None, None]
+            tree_position_ids = torch.from_numpy(tp_np).to(hidden_states.device, non_blocking=True)
+            draft_tokens = draft_tokens[None]
+            max_depth = int(tp_np.max()) + 1
+            position_ids_list = tp_np.tolist()
+        else:
+            mask_index_list = mask_index.tolist()
+            tree_mask = torch.eye(total_tokens + 1).bool()
+            tree_mask[:, 0] = True
+            for i in range(total_tokens):
+                tree_mask[i + 1].add_(tree_mask[mask_index_list[i]])
+            tree_position_ids = torch.sum(tree_mask, dim=1) - 1
+            tree_mask = tree_mask.float()[None, None]
+            draft_tokens = draft_tokens[None]
+            max_depth = int(torch.max(tree_position_ids).item()) + 1
+            position_ids_list = tree_position_ids.tolist()
+            tree_position_ids = tree_position_ids.to(hidden_states.device)
 
         del flat_parents_list, scores_list, ss_token_list, draft_parents
 
-        max_depth = torch.max(tree_position_ids) + 1
-        noleaf_index = torch.unique(mask_index).tolist()
-        noleaf_num = len(noleaf_index) - 1
+        noleaf_set = set(mask_index_list)
+        noleaf_num = len(noleaf_set) - 1
         leaf_num = total_tokens - noleaf_num
 
-        retrieve_indices = (torch.zeros(leaf_num, max_depth.item(), dtype=torch.long) - 1).tolist()
+        retrieve_indices = [[-1] * max_depth for _ in range(leaf_num)]
         rid = 0
-        position_ids_list = tree_position_ids.tolist()
         for i in range(total_tokens + 1):
-            if i not in noleaf_index:
+            if i not in noleaf_set:
                 cid = i
                 d = position_ids_list[i]
                 for j in reversed(range(d + 1)):
@@ -910,8 +1074,7 @@ class Model(nn.Module):
                                       key=lambda lst: [x if x >= 0 else maxitem for x in lst])
 
         retrieve_indices = torch.tensor(retrieve_indices, dtype=torch.long)
-        del mask_index, mask_index_list, noleaf_index, noleaf_num, leaf_num, max_depth, rid
-        tree_position_ids = tree_position_ids.to(hidden_states.device)
+        del mask_index, mask_index_list, noleaf_set, noleaf_num, leaf_num, max_depth, rid
 
         return draft_tokens, retrieve_indices, tree_mask, tree_position_ids, cnet_step, total_tokens, layer_expand_ks
 
